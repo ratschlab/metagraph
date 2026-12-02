@@ -356,6 +356,170 @@ int run_server(Config *config) {
         logger->info("[Server] /search result cache disabled (--cache-size 0)");
     }
 
+    using CacheHandle = std::shared_ptr<ServerQueryCache::Handle>;
+    auto compute = [&](const SearchRequest &search_request,
+                       const std::vector<std::string> &graphs_to_query, bool load_in_ram,
+                       size_t request_id, const CacheHandle &handle_holder, bool background) {
+        Json::Value result;
+        try {
+            if (!config->fnames.size()) {
+                logger->trace("Request {}: Started querying graph {}, in total graphs being queried at the moment: {}",
+                              request_id, config->infbase, graphs_being_queried.fetch_add(1) + 1);
+                try {
+                    result = process_search_request(search_request, *anno_graph.get());
+                } catch (...) {
+                    graphs_being_queried--;
+                    throw;
+                }
+                graphs_being_queried--;
+            } else {
+                std::mutex mu;
+                struct PendingQueries {
+                    std::vector<std::shared_future<std::exception_ptr>> futures;
+                    ~PendingQueries() {
+                        // Tasks capture request-local state, including mu and result.
+                        for (auto &future : futures)
+                            future.wait();
+                    }
+                } pending;
+                auto &futures = pending.futures;
+                size_t num_queries = 0;
+                for (const auto &name : graphs_to_query)
+                    num_queries += indexes.at(name).size();
+                // Once a task is launched, recording its future must not allocate.
+                futures.reserve(num_queries);
+                for (const auto &name : graphs_to_query) {
+                    for (const auto &[graph_fname, anno_fname] : indexes[name]) {
+                        futures.push_back(graphs_pool.enqueue([&,config,name=name,graph_fname=graph_fname,anno_fname=anno_fname]() {
+                            logger->trace("Request {}: Started querying graph {}. In total graphs being queried at the moment: {}",
+                                          request_id, graph_fname, graphs_being_queried.fetch_add(1) + 1);
+                            size_t index_size_reserved = 0;
+                            auto release_memory = [&]() {
+                                if (!index_size_reserved)
+                                    return;
+                                {
+                                    std::unique_lock<std::mutex> lock(space_mutex);
+                                    memory_left += index_size_reserved;
+                                }
+                                index_size_reserved = 0;
+                                space_cv.notify_all();
+                            };
+                            try {
+                                std::unique_ptr<AnnotatedDBG> index_loaded;
+                                const AnnotatedDBG *index;
+                                bool in_ram = load_in_ram;
+                                size_t index_size = in_ram ? std::filesystem::file_size(graph_fname)
+                                                                + std::filesystem::file_size(anno_fname)
+                                                           : -1;
+                                if (in_ram && index_size > memory_all) {
+                                    logger->warn("Request {}: Graph of size {} GB is too large to fit into "
+                                                 "RAM (reserved memory: {} GB). It will be queried with mmap",
+                                                 request_id, index_size / 1e9, memory_all / 1e9);
+                                    in_ram = false;
+                                }
+                                Timer timer;
+                                if (in_ram) {
+                                    {
+                                        std::unique_lock<std::mutex> lock(space_mutex);
+                                        space_cv.wait(lock, [&]() {
+                                            return memory_left >= index_size;
+                                        });
+                                        memory_left -= index_size;
+                                    }
+                                    index_size_reserved = index_size;
+                                    logger->trace("Request {}: Loading graph {} of size {} GB to RAM...",
+                                                  request_id, graph_fname, index_size / 1e9);
+                                    timer.reset();
+                                    Config config_copy = *config;
+                                    config_copy.infbase = graph_fname;
+                                    config_copy.infbase_annotators = { anno_fname };
+                                    index_loaded = initialize_annotated_dbg(config_copy);
+                                    index = index_loaded.get();
+                                } else {
+                                    index = graphs_cache.at({ graph_fname, anno_fname }).get();
+                                }
+
+                                const auto &pair_id = pair_ids.at({ name, graph_fname, anno_fname });
+                                auto json = process_search_request(search_request, *index);
+                                for (auto &sequence : json) {
+                                    // Pair identity must accompany both the rows and their cut.
+                                    for (const char *field : {"results", "cuts"}) {
+                                        if (!sequence.isMember(field))
+                                            continue;
+                                        for (auto &value : sequence[field]) {
+                                            value["graph"] = name;
+                                            value["pair_id"] = pair_id;
+                                        }
+                                    }
+                                }
+                                logger->trace("Request {}: {} graph {} {} in {} sec",
+                                              request_id, in_ram ? "Loaded and searched" : "Searched",
+                                              graph_fname, anno_fname, timer.elapsed());
+
+                                index_loaded.reset();
+                                release_memory();
+
+                                std::lock_guard<std::mutex> lock(mu);
+                                if (result.empty()) {
+                                    result = std::move(json);
+                                } else {
+                                    assert(json.size() == result.size());
+                                    for (Json::ArrayIndex i = 0; i < result.size(); ++i) {
+                                        if (result[i][SeqSearchResult::SEQ_DESCRIPTION_JSON_FIELD]
+                                                != json[i][SeqSearchResult::SEQ_DESCRIPTION_JSON_FIELD]) {
+                                            throw std::logic_error("ERROR: Results for different sequences can't be merged");
+                                        }
+                                        for (auto&& value : json[i]["results"]) {
+                                            result[i]["results"].append(std::move(value));
+                                        }
+                                        for (auto&& value : json[i]["cuts"]) {
+                                            result[i]["cuts"].append(std::move(value));
+                                        }
+                                    }
+                                }
+                            } catch (...) {
+                                release_memory();
+                                graphs_being_queried--;
+                                return std::current_exception();
+                            }
+                            graphs_being_queried--;
+                            return std::exception_ptr();
+                        }));
+                    }
+                }
+                for (auto &future : futures) {
+                    if (auto ex = future.get())
+                        std::rethrow_exception(ex);
+                }
+            }
+
+            // Serialize once: the cached form *is* the response
+            // body. Cache hits then skip serialization entirely.
+            std::string serialized = Json::writeString(Json::StreamWriterBuilder(), result);
+            if (handle_holder) {
+                size_t bytes = serialized.size();
+                bool retained = background ? handle_holder->set_result(std::move(serialized))
+                                           : handle_holder->set_result(serialized);
+                logger->info("[Server] Request {}: cache {} {:.1f} KB  "
+                             "(occupancy {:.1f}/{:.0f} MB, {} entries)",
+                             request_id, retained ? "STORE" : "BYPASS", bytes / 1e3,
+                             search_cache.size_bytes() / 1e6,
+                             cache_size_bytes / 1e6,
+                             search_cache.entry_count());
+            }
+            return serialized;
+        } catch (...) {
+            if (handle_holder && handle_holder->is_miss())
+                handle_holder->set_exception(std::current_exception());
+            throw;
+        }
+    };
+    // Search coordinators wait on graphs_pool. A separate pool keeps GETs
+    // serviceable while graph work is queued, including on a one-thread server.
+    const size_t max_jobs = 2 * num_server_threads;
+    std::once_flag start_jobs;
+    std::unique_ptr<ThreadPool> job_pool;
+
     HttpServer server;
 
     // Keep the cache handle alive until the asynchronous response write completes.
@@ -364,6 +528,10 @@ int run_server(Config *config) {
         size_t request_id = num_requests++;
         auto handle_holder = cache_size_bytes
                 ? std::make_shared<ServerQueryCache::Handle>() : nullptr;
+        auto query = request->parse_query_string();
+        auto mode = query.find("async");
+        bool async = handle_holder && mode != query.end() && mode->second == "1";
+        auto status = SimpleWeb::StatusCode::success_ok;
         process_request(response, request, request_id,
             [&, handle_holder](const std::string &content) -> std::string {
                 if (!config->fnames.size() && anno_graph.wait_for(0s) != std::future_status::ready)
@@ -373,7 +541,7 @@ int run_server(Config *config) {
                 if (logger->should_log(spdlog::level::trace))
                     logger->trace("[Server] Request {}: {}", request_id, content_json.toStyledString());
 
-                const auto search_request = parse_search_request(content_json, *config);
+                auto search_request = parse_search_request(content_json, *config);
                 // Validate fields omitted from the key before returning a cached result.
                 std::vector<std::string> graphs_to_query;
                 bool load_in_ram = false;
@@ -385,6 +553,7 @@ int run_server(Config *config) {
                     load_in_ram = content_json.get("in_ram", false).asBool() && loaded_with_mmap;
                 }
 
+                Json::Value ticket;
                 if (handle_holder) {
                     std::string graph_identity = config->infbase;
                     if (!config->fnames.empty()) {
@@ -396,9 +565,21 @@ int run_server(Config *config) {
                         }
                         graph_identity = oss.str();
                     }
-                    *handle_holder = search_cache.acquire(
-                        make_search_cache_key(search_request, graph_identity));
-                    if (!handle_holder->is_miss()) {
+                    auto key = make_search_cache_key(search_request, graph_identity);
+                    if (async) {
+                        std::string id;
+                        *handle_holder = search_cache.acquire_job(key, max_jobs, id);
+                        if (!*handle_holder) {
+                            status = SimpleWeb::StatusCode::server_error_service_unavailable;
+                            return R"({"code":"busy","error":"All search job slots are busy"})";
+                        }
+                        handle_holder->mark_protected();
+                        ticket["job_id"] = std::move(id);
+                        status = SimpleWeb::StatusCode::success_accepted;
+                    } else {
+                        *handle_holder = search_cache.acquire(key);
+                    }
+                    if (!async && !handle_holder->is_miss()) {
                         auto cached = handle_holder->get();
                         logger->info("[Server] Request {}: cache HIT  {:.1f} KB  "
                                      "(occupancy {:.1f}/{:.0f} MB, {} entries)",
@@ -410,163 +591,26 @@ int run_server(Config *config) {
                     }
                 }
 
-                // Cache miss: run the search, publish the result. If the
-                // compute throws, propagate the exception to any duplicate
-                // waiters via set_exception() before re-throwing.
-                Json::Value result;
-                try {
-                    if (!config->fnames.size()) {
-                        logger->trace("Request {}: Started querying graph {}, in total graphs being queried at the moment: {}",
-                                      request_id, config->infbase, graphs_being_queried.fetch_add(1) + 1);
+                if (async && handle_holder->is_miss()) {
+                    std::call_once(start_jobs, [&] {
+                        job_pool = std::make_unique<ThreadPool>(num_server_threads, max_jobs);
+                    });
+                    job_pool->enqueue([&, handle_holder, request_id, load_in_ram,
+                                      query = std::move(search_request),
+                                      names = std::move(graphs_to_query)] {
                         try {
-                            result = process_search_request(search_request, *anno_graph.get());
+                            compute(query, names, load_in_ram, request_id, handle_holder, true);
                         } catch (...) {
-                            graphs_being_queried--;
-                            throw;
+                            // compute published the exception to the polling handle.
                         }
-                        graphs_being_queried--;
-                    } else {
-                        std::mutex mu;
-                        struct PendingQueries {
-                            std::vector<std::shared_future<std::exception_ptr>> futures;
-                            ~PendingQueries() {
-                                // Tasks capture request-local state, including mu and result.
-                                for (auto &future : futures)
-                                    future.wait();
-                            }
-                        } pending;
-                        auto &futures = pending.futures;
-                        size_t num_queries = 0;
-                        for (const auto &name : graphs_to_query)
-                            num_queries += indexes.at(name).size();
-                        // Once a task is launched, recording its future must not allocate.
-                        futures.reserve(num_queries);
-                        for (const auto &name : graphs_to_query) {
-                            for (const auto &[graph_fname, anno_fname] : indexes[name]) {
-                                futures.push_back(graphs_pool.enqueue([&,config,name=name,graph_fname=graph_fname,anno_fname=anno_fname]() {
-                                    logger->trace("Request {}: Started querying graph {}. In total graphs being queried at the moment: {}",
-                                                  request_id, graph_fname, graphs_being_queried.fetch_add(1) + 1);
-                                    size_t index_size_reserved = 0;
-                                    auto release_memory = [&]() {
-                                        if (!index_size_reserved)
-                                            return;
-                                        {
-                                            std::unique_lock<std::mutex> lock(space_mutex);
-                                            memory_left += index_size_reserved;
-                                        }
-                                        index_size_reserved = 0;
-                                        space_cv.notify_all();
-                                    };
-                                    try {
-                                        std::unique_ptr<AnnotatedDBG> index_loaded;
-                                        const AnnotatedDBG *index;
-                                        bool in_ram = load_in_ram;
-                                        size_t index_size = in_ram ? std::filesystem::file_size(graph_fname)
-                                                                        + std::filesystem::file_size(anno_fname)
-                                                                   : -1;
-                                        if (in_ram && index_size > memory_all) {
-                                            logger->warn("Request {}: Graph of size {} GB is too large to fit into "
-                                                         "RAM (reserved memory: {} GB). It will be queried with mmap",
-                                                         request_id, index_size / 1e9, memory_all / 1e9);
-                                            in_ram = false;
-                                        }
-                                        Timer timer;
-                                        if (in_ram) {
-                                            {
-                                                std::unique_lock<std::mutex> lock(space_mutex);
-                                                space_cv.wait(lock, [&]() {
-                                                    return memory_left >= index_size;
-                                                });
-                                                memory_left -= index_size;
-                                            }
-                                            index_size_reserved = index_size;
-                                            logger->trace("Request {}: Loading graph {} of size {} GB to RAM...",
-                                                          request_id, graph_fname, index_size / 1e9);
-                                            timer.reset();
-                                            Config config_copy = *config;
-                                            config_copy.infbase = graph_fname;
-                                            config_copy.infbase_annotators = { anno_fname };
-                                            index_loaded = initialize_annotated_dbg(config_copy);
-                                            index = index_loaded.get();
-                                        } else {
-                                            index = graphs_cache.at({ graph_fname, anno_fname }).get();
-                                        }
-
-                                        const auto &pair_id = pair_ids.at({ name, graph_fname, anno_fname });
-                                        auto json = process_search_request(search_request, *index);
-                                        for (auto &sequence : json) {
-                                            // Pair identity must accompany both the rows and their cut.
-                                            for (const char *field : {"results", "cuts"}) {
-                                                if (!sequence.isMember(field))
-                                                    continue;
-                                                for (auto &value : sequence[field]) {
-                                                    value["graph"] = name;
-                                                    value["pair_id"] = pair_id;
-                                                }
-                                            }
-                                        }
-                                        logger->trace("Request {}: {} graph {} {} in {} sec",
-                                                      request_id, in_ram ? "Loaded and searched" : "Searched",
-                                                      graph_fname, anno_fname, timer.elapsed());
-
-                                        index_loaded.reset();
-                                        release_memory();
-
-                                        std::lock_guard<std::mutex> lock(mu);
-                                        if (result.empty()) {
-                                            result = std::move(json);
-                                        } else {
-                                            assert(json.size() == result.size());
-                                            for (Json::ArrayIndex i = 0; i < result.size(); ++i) {
-                                                if (result[i][SeqSearchResult::SEQ_DESCRIPTION_JSON_FIELD]
-                                                        != json[i][SeqSearchResult::SEQ_DESCRIPTION_JSON_FIELD]) {
-                                                    throw std::logic_error("ERROR: Results for different sequences can't be merged");
-                                                }
-                                                for (auto&& value : json[i]["results"]) {
-                                                    result[i]["results"].append(std::move(value));
-                                                }
-                                                for (auto&& value : json[i]["cuts"]) {
-                                                    result[i]["cuts"].append(std::move(value));
-                                                }
-                                            }
-                                        }
-                                    } catch (...) {
-                                        release_memory();
-                                        graphs_being_queried--;
-                                        return std::current_exception();
-                                    }
-                                    graphs_being_queried--;
-                                    return std::exception_ptr();
-                                }));
-                            }
-                        }
-                        for (auto &future : futures) {
-                            if (auto ex = future.get())
-                                std::rethrow_exception(ex);
-                        }
-                    }
-                } catch (...) {
-                    if (handle_holder)
-                        handle_holder->set_exception(std::current_exception());
-                    throw;
+                    });
                 }
-
-                // Serialize once: the cached form *is* the response
-                // body. Cache hits then skip serialization entirely.
-                std::string serialized = Json::writeString(Json::StreamWriterBuilder(), result);
-                if (handle_holder) {
-                    bool retained = handle_holder->set_result(serialized);
-                    logger->info("[Server] Request {}: cache {} {:.1f} KB  "
-                                 "(occupancy {:.1f}/{:.0f} MB, {} entries)",
-                                 request_id, retained ? "STORE" : "BYPASS", serialized.size() / 1e3,
-                                 search_cache.size_bytes() / 1e6,
-                                 cache_size_bytes / 1e6,
-                                 search_cache.entry_count());
-                }
-                return serialized;
+                if (async)
+                    return Json::writeString(Json::StreamWriterBuilder(), ticket);
+                return compute(search_request, graphs_to_query, load_in_ram, request_id, handle_holder, false);
             },
-            [handle_holder, request_id](const SimpleWeb::error_code &ec) {
-                if (!handle_holder || !*handle_holder)
+            [handle_holder, request_id, async](const SimpleWeb::error_code &ec) {
+                if (async || !handle_holder || !*handle_holder)
                     return;  // never acquired (e.g. early throw before acquire)
                 if (ec) {
                     logger->info("[Server] Request {}: delivery FAILED ({})", request_id, ec.message());
@@ -574,8 +618,32 @@ int run_server(Config *config) {
                 } else {
                     handle_holder->mark_delivered();
                 }
-            });
+            }, async ? &status : nullptr);
     };
+
+    server.resource["^/search/([0-9a-f-]{36})$"]["GET"] =
+        [&](shared_ptr<HttpServer::Response> response, shared_ptr<HttpServer::Request> request) {
+            auto handle = std::make_shared<ServerQueryCache::Handle>(
+                    search_cache.find_job(request->path_match[1].str()));
+            auto status = SimpleWeb::StatusCode::success_ok;
+            bool ready = *handle && handle->ready();
+            process_request(response, request, num_requests++, [&](const std::string &) -> std::string {
+                if (!*handle) {
+                    status = SimpleWeb::StatusCode::client_error_not_found;
+                    return R"({"error":"Unknown or expired search job"})";
+                }
+                if (!ready) {
+                    status = SimpleWeb::StatusCode::success_accepted;
+                    return R"({"status":"running"})";
+                }
+                return *handle->get();
+            }, [handle, ready](const SimpleWeb::error_code &ec) {
+                if (ready) {
+                    if (ec) handle->mark_protected();
+                    else handle->mark_delivered();
+                }
+            }, &status);
+        };
 
     server.resource["^/align"]["POST"] = [&](shared_ptr<HttpServer::Response> response,
                                              shared_ptr<HttpServer::Request> request) {

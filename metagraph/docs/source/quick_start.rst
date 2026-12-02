@@ -957,6 +957,22 @@ It is an output field. Existing request selectors keep their documented names an
 
 .. _search_cut_statements:
 
+Fetching a search by job ID
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+For a long search, submit the usual JSON body to ``POST /search?async=1``.
+A cache-enabled server returns HTTP 202 with a ``job_id``. Call
+``GET /search/{job_id}`` on the same index. HTTP 202 means the job is still
+running. HTTP 200 carries the usual search result. Keep the ID private.
+
+The server shares the calculation with identical synchronous or asynchronous
+requests. IDs expire five minutes after completion and may disappear earlier
+under cache pressure or after a restart. If the ID is unknown (HTTP 404),
+submit the original request again. When all job slots are running, submission
+returns HTTP 503. Servers with caching disabled and older servers return the
+synchronous result directly. Ordinary ``POST /search`` continues to return
+the result on the original connection.
+
 Search result limits and pair identity
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

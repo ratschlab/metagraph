@@ -97,12 +97,15 @@ void process_request(std::shared_ptr<HttpServer::Response> &response,
                      const std::shared_ptr<HttpServer::Request> &request,
                      size_t request_id,
                      const std::function<std::string(const std::string &)> &process,
-                     std::function<void(const SimpleWeb::error_code &)> on_sent) {
+                     std::function<void(const SimpleWeb::error_code &)> on_sent,
+                     const SimpleWeb::StatusCode *response_status) {
     logger->info("[Server] {} request {} from {}", request->path, request_id,
                  request->remote_endpoint().address().to_string());
     Timer timer;
     std::string content = request->content.string();
     SimpleWeb::CaseInsensitiveMultimap header({ { "Content-Type", "application/json" } });
+    if (response_status)
+        header.emplace("Cache-Control", "no-store");
     SimpleWeb::StatusCode status;
     std::string ret;
 
@@ -111,6 +114,8 @@ void process_request(std::shared_ptr<HttpServer::Response> &response,
         // process() is expected to return the response body already
         // serialized as JSON (a std::string).
         ret = process(content);
+        if (response_status)
+            status = *response_status;
         if (is_compression_requested(request)) {
             ret = compress_string(ret);
             header.insert(std::make_pair("Content-Encoding", "deflate"));

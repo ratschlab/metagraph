@@ -1,5 +1,7 @@
 #include "server_cache.hpp"
 
+#include <boost/uuid/random_generator.hpp>
+#include <boost/uuid/uuid_io.hpp>
 #include <exception>
 #include <iomanip>
 #include <limits>
@@ -67,6 +69,10 @@ ServerQueryCache::ResultPtr ServerQueryCache::Handle::get() const {
     return entry_->future.get();
 }
 
+bool ServerQueryCache::Handle::ready() const {
+    return entry_->future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+}
+
 bool ServerQueryCache::Handle::set_result(std::string response) {
     auto ptr = std::make_shared<const std::string>(std::move(response));
     size_t bytes = ptr->capacity() + 1;
@@ -120,6 +126,10 @@ ServerQueryCache::Handle ServerQueryCache::acquire(const std::string &key) {
 
     std::lock_guard<std::mutex> lock(mutex_);
 
+    return acquire_locked(key);
+}
+
+ServerQueryCache::Handle ServerQueryCache::acquire_locked(const std::string &key) {
     auto it = map_.find(key);
     if (it != map_.end()) {
         // Hit. Bump waiters, move to MRU.
@@ -147,6 +157,64 @@ ServerQueryCache::Handle ServerQueryCache::acquire(const std::string &key) {
     return Handle(this, std::move(entry), std::move(producer));
 }
 
+ServerQueryCache::Handle ServerQueryCache::acquire_job(const std::string &key, size_t max_jobs,
+                                                      std::string &id) {
+    Handle handle;  // Release after unlocking, including on an allocation failure.
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    auto oldest = jobs_.end();
+    auto delivered = jobs_.end();
+    for (auto it = jobs_.begin(); it != jobs_.end();) {
+        auto published = it->second->published_at;
+        if (published == std::chrono::steady_clock::time_point{}) {
+            ++it;
+        } else if (now - published >= std::chrono::minutes(5)) {
+            it = jobs_.erase(it);
+        } else {
+            if (oldest == jobs_.end() || published < oldest->second->published_at)
+                oldest = it;
+            if (it->second->delivery == DeliveryState::DELIVERED
+                    && (delivered == jobs_.end() || published < delivered->second->published_at))
+                delivered = it;
+            ++it;
+        }
+    }
+    auto cached = map_.find(key);
+    if (cached != map_.end() && jobs_.count(cached->second->job_id)) {
+        id = cached->second->job_id;
+        return acquire_locked(key);
+    }
+    if (jobs_.size() >= max_jobs) {
+        if (oldest == jobs_.end())
+            return {};
+        jobs_.erase(delivered != jobs_.end() ? delivered : oldest);
+    }
+    handle = acquire_locked(key);
+    auto &entry = handle.entry_;
+    entry->job_id = boost::uuids::to_string(boost::uuids::random_generator()());
+    if (entry->published_at != std::chrono::steady_clock::time_point{})
+        entry->published_at = now;  // A fresh ticket for an older cached result.
+    jobs_.emplace(entry->job_id, entry);
+    id = entry->job_id;
+    return handle;
+}
+
+ServerQueryCache::Handle ServerQueryCache::find_job(const std::string &id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = jobs_.find(id);
+    if (it == jobs_.end())
+        return {};
+    auto entry = it->second;
+    if (entry->published_at != std::chrono::steady_clock::time_point{}
+            && std::chrono::steady_clock::now() - entry->published_at >= std::chrono::minutes(5)) {
+        jobs_.erase(it);
+        return {};
+    }
+    entry->waiters.fetch_add(1, std::memory_order_relaxed);
+    touch_lru_locked(entry);
+    return Handle(this, std::move(entry), nullptr);
+}
+
 void ServerQueryCache::release_waiter(const std::shared_ptr<Entry> &entry) {
     int prev = entry->waiters.fetch_sub(1, std::memory_order_acq_rel);
     if (prev > 1)
@@ -170,7 +238,7 @@ bool ServerQueryCache::on_result_ready(const std::shared_ptr<Entry> &entry,
     std::lock_guard<std::mutex> lock(mutex_);
     if (!entry->in_cache)
         return false;  // Detached entry from the disabled-cache path.
-    entry->ready_at = std::chrono::steady_clock::now();
+    entry->published_at = entry->ready_at = std::chrono::steady_clock::now();
     // Charge both stored keys, the response allocation and an estimate of
     // entry/container bookkeeping, so even empty responses consume budget.
     size_t charged_size = size + 2 * (entry->key.capacity() + 1)
@@ -178,6 +246,10 @@ bool ServerQueryCache::on_result_ready(const std::shared_ptr<Entry> &entry,
                           + sizeof(std::string) + 8 * sizeof(void *);
     // An entry that cannot fit would evict useful results, then itself.
     if (charged_size > max_size_bytes_) {
+        if (!entry->job_id.empty()) {
+            jobs_.erase(oversized_job_);
+            oversized_job_ = entry->job_id;
+        }
         discard_locked(entry);
         return false;
     }
@@ -189,6 +261,7 @@ bool ServerQueryCache::on_result_ready(const std::shared_ptr<Entry> &entry,
 
 void ServerQueryCache::discard(const std::shared_ptr<Entry> &entry) {
     std::lock_guard<std::mutex> lock(mutex_);
+    entry->published_at = std::chrono::steady_clock::now();
     discard_locked(entry);
 }
 
@@ -241,6 +314,7 @@ void ServerQueryCache::evict_under_pressure_locked() {
                     || (keep_protected && is_within_protection_window(*entry)))
                 continue;
             total_size_bytes_ -= entry->size_bytes;
+            jobs_.erase(entry->job_id);
             map_.erase(entry->key);
             entry->in_cache = false;
             it = lru_.erase(it);

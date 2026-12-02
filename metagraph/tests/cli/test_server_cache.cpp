@@ -18,6 +18,10 @@ namespace cli {
 // Set up expired windows without sleeps or a clock hook in the production path.
 class ServerQueryCacheTestAccess {
   public:
+    static void expire_job(ServerQueryCache &cache, const std::string &id) {
+        std::lock_guard<std::mutex> lock(cache.mutex_);
+        cache.jobs_.at(id)->published_at = std::chrono::steady_clock::now() - std::chrono::minutes(6);
+    }
     static void expire(ServerQueryCache &cache, const std::string &key) {
         std::lock_guard<std::mutex> lock(cache.mutex_);
         cache.map_.at(key)->ready_at = std::chrono::steady_clock::now()
@@ -54,6 +58,47 @@ TEST(ServerQueryCache, MissThenHit) {
     EXPECT_FALSE(h2.is_miss());
     auto val2 = h2.get();
     EXPECT_EQ(val1.get(), val2.get());  // both handles share the same response object
+}
+
+
+TEST(ServerQueryCache, PollRunningJobAndRenewExpiredId) {
+    ServerQueryCache cache(4096);
+    std::string id, duplicate, other;
+    auto producer = cache.acquire_job("first", 1, id);
+    ASSERT_TRUE(producer.is_miss());
+    auto pending = cache.find_job(id);
+    ASSERT_TRUE(pending);
+    EXPECT_FALSE(pending.ready());
+    EXPECT_FALSE(cache.acquire_job("first", 1, duplicate).is_miss());
+    EXPECT_EQ(id, duplicate);
+    EXPECT_FALSE(cache.acquire_job("other", 1, other));
+    EXPECT_FALSE(cache.contains("other"));
+    producer.set_result("done");
+    EXPECT_TRUE(pending.ready());
+    EXPECT_EQ(*pending.get(), "done");
+    ServerQueryCacheTestAccess::expire_job(cache, id);
+    EXPECT_FALSE(cache.find_job(id));
+    auto renewed = cache.acquire_job("first", 1, duplicate);
+    EXPECT_NE(id, duplicate);
+    ASSERT_FALSE(renewed.is_miss());
+    EXPECT_EQ(*cache.find_job(duplicate).get(), "done");
+}
+
+TEST(ServerQueryCache, PollOversizedResultAndProducerError) {
+    ServerQueryCache cache(4096);
+    std::string id, failed;
+    {
+        auto producer = cache.acquire_job("large", 2, id);
+        EXPECT_FALSE(producer.set_result(response_of_kib(8)));
+    }
+    ASSERT_FALSE(cache.contains("large"));
+    EXPECT_EQ(*cache.find_job(id).get(), response_of_kib(8));
+    {
+        auto producer = cache.acquire_job("failure", 2, failed);
+        producer.set_exception(std::make_exception_ptr(std::runtime_error("search failed")));
+    }
+    EXPECT_THROW(cache.find_job(failed).get(), std::runtime_error);
+    EXPECT_TRUE(cache.acquire("failure").is_miss());
 }
 
 

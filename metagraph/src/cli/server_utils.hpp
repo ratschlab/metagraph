@@ -22,7 +22,8 @@ void process_request(std::shared_ptr<HttpServer::Response> &response,
                      const std::shared_ptr<HttpServer::Request> &request,
                      size_t request_id,
                      const std::function<std::string(const std::string &)> &process,
-                     std::function<void(const SimpleWeb::error_code &)> on_sent = nullptr);
+                     std::function<void(const SimpleWeb::error_code &)> on_sent = nullptr,
+                     const SimpleWeb::StatusCode *response_status = nullptr);
 
 class CurrentlyInitializingError : public std::runtime_error {
   public:
