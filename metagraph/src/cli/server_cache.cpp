@@ -73,6 +73,14 @@ bool ServerQueryCache::Handle::ready() const {
     return entry_->future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
 }
 
+bool ServerQueryCache::Handle::ready_by(std::chrono::steady_clock::time_point deadline) const {
+    if (!ready())
+        return false;
+    std::lock_guard<std::mutex> lock(cache_->mutex_);
+    return entry_->published_at != std::chrono::steady_clock::time_point{}
+            && entry_->published_at <= deadline;
+}
+
 bool ServerQueryCache::Handle::set_result(std::string response) {
     auto ptr = std::make_shared<const std::string>(std::move(response));
     size_t bytes = ptr->capacity() + 1;

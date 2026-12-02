@@ -77,6 +77,7 @@ class ServerQueryCache {
         // set_result/set_exception, otherwise it deadlocks the producer.
         ResultPtr get() const;
         bool ready() const;
+        bool ready_by(std::chrono::steady_clock::time_point deadline) const;
 
         // Producer-only: publish the result (or thrown exception) to
         // all current and future waiters of this entry's shared_future.

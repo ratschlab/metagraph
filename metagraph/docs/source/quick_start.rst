@@ -961,7 +961,8 @@ Fetching a search by job ID
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 For a long search, submit the usual JSON body to ``POST /search?async=1``.
-A cache-enabled server returns HTTP 202 with a ``job_id``. Call
+A cache-enabled server returns the result directly (HTTP 200) if it is ready
+within 15 seconds. Otherwise it returns HTTP 202 with a ``job_id``. Call
 ``GET /search/{job_id}`` on the same index. HTTP 202 means the job is still
 running. HTTP 200 carries the usual search result. Keep the ID private.
 

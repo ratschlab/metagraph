@@ -215,6 +215,25 @@ std::vector<std::string> filter_graphs_from_list(
 }
 
 
+// Keep HTTP workers available for polls and other requests during the grace period.
+static void await_search_result(std::shared_ptr<asio::steady_timer> timer,
+                                std::chrono::steady_clock::time_point deadline,
+                                std::shared_ptr<ServerQueryCache::Handle> handle,
+                                std::function<void(bool)> reply) {
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    const bool ready = handle->ready_by(deadline);
+    if (ready || now >= deadline) {
+        reply(ready);
+        return;
+    }
+    timer->expires_at(std::min(deadline, now + milliseconds(50)));
+    timer->async_wait([timer, deadline, handle, reply = std::move(reply)](const asio::error_code &ec) mutable {
+        if (!ec)
+            await_search_result(std::move(timer), deadline, std::move(handle), std::move(reply));
+    });
+}
+
 int run_server(Config *config) {
     assert(config);
     // Register before loading so termination also works when running as PID 1.
@@ -530,10 +549,12 @@ int run_server(Config *config) {
                 ? std::make_shared<ServerQueryCache::Handle>() : nullptr;
         auto query = request->parse_query_string();
         auto mode = query.find("async");
+        Timer elapsed;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
         bool async = handle_holder && mode != query.end() && mode->second == "1";
         auto status = SimpleWeb::StatusCode::success_ok;
         process_request(response, request, request_id,
-            [&, handle_holder](const std::string &content) -> std::string {
+            [&, handle_holder](const std::string &content) -> std::optional<std::string> {
                 if (!config->fnames.size() && anno_graph.wait_for(0s) != std::future_status::ready)
                     throw CurrentlyInitializingError();  // graph still loading
 
@@ -575,7 +596,6 @@ int run_server(Config *config) {
                         }
                         handle_holder->mark_protected();
                         ticket["job_id"] = std::move(id);
-                        status = SimpleWeb::StatusCode::success_accepted;
                     } else {
                         *handle_holder = search_cache.acquire(key);
                     }
@@ -605,8 +625,23 @@ int run_server(Config *config) {
                         }
                     });
                 }
-                if (async)
-                    return Json::writeString(Json::StreamWriterBuilder(), ticket);
+                if (async) {
+                    auto reply = [response, request, request_id, elapsed, handle_holder,
+                                  ticket = std::move(ticket)](bool ready) {
+                        auto status = ready ? SimpleWeb::StatusCode::success_ok
+                                            : SimpleWeb::StatusCode::success_accepted;
+                        send_json_response(response, request, request_id, elapsed, [&] {
+                            return ready ? *handle_holder->get()
+                                         : Json::writeString(Json::StreamWriterBuilder(), ticket);
+                        }, [handle_holder, ready](const SimpleWeb::error_code &ec) {
+                            if (ready && !ec)
+                                handle_holder->mark_delivered();
+                        }, &status);
+                    };
+                    await_search_result(std::make_shared<asio::steady_timer>(*server.io_service),
+                                        deadline, handle_holder, std::move(reply));
+                    return std::nullopt;
+                }
                 return compute(search_request, graphs_to_query, load_in_ram, request_id, handle_holder, false);
             },
             [handle_holder, request_id, async](const SimpleWeb::error_code &ec) {

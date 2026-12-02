@@ -96,13 +96,23 @@ std::string json_str_with_error_msg(const std::string &msg) {
 void process_request(std::shared_ptr<HttpServer::Response> &response,
                      const std::shared_ptr<HttpServer::Request> &request,
                      size_t request_id,
-                     const std::function<std::string(const std::string &)> &process,
+                     const std::function<std::optional<std::string>(const std::string &)> &process,
                      std::function<void(const SimpleWeb::error_code &)> on_sent,
                      const SimpleWeb::StatusCode *response_status) {
     logger->info("[Server] {} request {} from {}", request->path, request_id,
                  request->remote_endpoint().address().to_string());
     Timer timer;
     std::string content = request->content.string();
+    send_json_response(response, request, request_id, timer, [&] { return process(content); },
+                       std::move(on_sent), response_status);
+}
+
+void send_json_response(const std::shared_ptr<HttpServer::Response> &response,
+                        const std::shared_ptr<HttpServer::Request> &request,
+                        size_t request_id, const Timer &timer,
+                        const std::function<std::optional<std::string>()> &body,
+                        std::function<void(const SimpleWeb::error_code &)> on_sent,
+                        const SimpleWeb::StatusCode *response_status) {
     SimpleWeb::CaseInsensitiveMultimap header({ { "Content-Type", "application/json" } });
     if (response_status)
         header.emplace("Cache-Control", "no-store");
@@ -111,9 +121,10 @@ void process_request(std::shared_ptr<HttpServer::Response> &response,
 
     try {
         status = SimpleWeb::StatusCode::success_ok;
-        // process() is expected to return the response body already
-        // serialized as JSON (a std::string).
-        ret = process(content);
+        auto result = body();
+        if (!result)
+            return;
+        ret = std::move(*result);
         if (response_status)
             status = *response_status;
         if (is_compression_requested(request)) {

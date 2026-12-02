@@ -80,22 +80,23 @@ class TestServerCache(TestingBase):
                 self.assertEqual(response.json(), first.json())
             self.assertNotRegex(log.read_text(), r'cache (HIT|STORE|BYPASS)')
 
-    def test_job_fetch_and_legacy_post_share_one_computation(self):
+    def test_fast_job_and_legacy_post_share_one_computation(self):
         graph, annotation = self.tiny_index()
         payload = {'FASTA': '>sample\nACGTACGTACGT\n'}
         with self.running_server('-i', graph, '-a', annotation) as (client, url, log):
             submit = client.post(url, params={'async': 1}, json=payload, timeout=5)
-            self.assertEqual(submit.status_code, 202, submit.text)
-            job = submit.json()['job_id']
+            self.assertEqual(submit.status_code, 200, submit.text)
             again = client.post(url, params={'async': 1}, json=payload, timeout=5)
-            self.assertEqual(again.json()['job_id'], job)
+            self.assertEqual(again.status_code, 200)
             legacy = client.post(url, json=payload, timeout=10)
             self.assertEqual(legacy.status_code, 200, legacy.text)
-            fetched = client.get(f'{url}/{job}', timeout=5)
-            self.assertEqual(fetched.status_code, 200, fetched.text)
-            self.assertEqual(fetched.json(), legacy.json())
+            self.assertEqual(submit.json(), legacy.json())
+            self.assertEqual(again.json(), legacy.json())
             self.assertEqual(log.read_text().count('cache STORE'), 1)
             self.assertEqual(client.get(url + '/' + '0' * 36, timeout=5).status_code, 404)
+            failure = client.post(url, params={'async': 1}, json=dict(payload, query_coords=True), timeout=5)
+            self.assertEqual(failure.status_code, 400, failure.text)
+            self.assertIn('Annotation does not support', failure.json()['error'])
         with self.running_server('-i', graph, '-a', annotation, '--cache-size', '0') as (client, url, _):
             fallback = client.post(url, params={'async': 1}, json=payload, timeout=10)
             self.assertEqual(fallback.status_code, 200)

@@ -84,6 +84,20 @@ TEST(ServerQueryCache, PollRunningJobAndRenewExpiredId) {
     EXPECT_EQ(*cache.find_job(duplicate).get(), "done");
 }
 
+TEST(ServerQueryCache, GraceDeadlineUsesPublicationTime) {
+    ServerQueryCache cache(4096);
+    std::string id;
+    auto producer = cache.acquire_job("grace", 1, id);
+    auto reader = cache.find_job(id);
+    using Clock = std::chrono::steady_clock;
+    EXPECT_FALSE(reader.ready_by(Clock::time_point::max()));
+    auto expired = Clock::now() - 1s;
+    producer.set_result("answer");
+    EXPECT_FALSE(reader.ready_by(expired));
+    EXPECT_TRUE(reader.ready_by(Clock::now()));
+    EXPECT_EQ(*reader.get(), "answer");
+}
+
 TEST(ServerQueryCache, PollOversizedResultAndProducerError) {
     ServerQueryCache cache(4096);
     std::string id, failed;
