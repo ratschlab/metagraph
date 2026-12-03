@@ -309,10 +309,17 @@ def test_mixed_count_and_coord_formats_are_mutually_exclusive(sample_list_path, 
     assert "mutually exclusive" in proc.stdout.decode()
 
 
-def test_build_help_mentions_defaults():
+@pytest.mark.parametrize("python_colors", ["0", "1"])
+def test_build_help_mentions_defaults(monkeypatch, python_colors):
+    monkeypatch.setenv("PYTHON_COLORS", python_colors)
     proc = run_wrapper(['build', '-h'])
     assert proc.returncode == 0
     out = proc.stdout.decode()
+    if python_colors == "0":
+        assert "\x1b[" not in out
+    elif sys.version_info >= (3, 14):
+        # The program name uses the workflow's bold foreground on color-capable argparse.
+        assert re.search(r"\x1b\[1m[^\x1b\n]*build\x1b\[0m", out)
     # Argparse may insert newlines + indentation into long help strings;
     # normalize all whitespace so substring checks are stable.
     out_norm = re.sub(r'\s+', ' ', out).strip()
