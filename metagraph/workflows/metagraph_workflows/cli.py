@@ -68,11 +68,11 @@ class _ColorHelpFormatter(argparse.RawTextHelpFormatter):
     come from our own coloring on top.
     """
 
-    def _set_color(self, color):
-        super()._set_color(color)
+    def _set_color(self, color, **kwargs):
+        super()._set_color(color, **kwargs)
         if color and getattr(self._theme, "prog", None):
             import dataclasses
-            self._theme = dataclasses.replace(
+            theme = dataclasses.replace(
                 self._theme,
                 # Prog name: bold default fg.
                 prog="\033[1m",
@@ -87,6 +87,11 @@ class _ColorHelpFormatter(argparse.RawTextHelpFormatter):
                 summary_action="",
                 summary_label="",
             )
+            # Python 3.15 exposes _theme as a read-only property backed by this cache.
+            if hasattr(self, "_cached_theme"):
+                self._cached_theme = theme
+            else:
+                self._theme = theme
 
     # Bold the contents of [..] defaults at end of help lines. We skip
     # bracket pairs that already contain an ANSI escape so existing
