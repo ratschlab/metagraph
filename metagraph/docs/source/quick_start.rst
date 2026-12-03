@@ -955,8 +955,6 @@ fingerprint.
 The ID is deterministic public metadata. Treat it as an identifier, never as a credential.
 It is an output field. Existing request selectors keep their documented names and syntax.
 
-.. _search_cut_statements:
-
 Fetching a search by job ID
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -973,6 +971,8 @@ submit the original request again. When all job slots are running, submission
 returns HTTP 503. Servers with caching disabled and older servers return the
 synchronous result directly. Ordinary ``POST /search`` continues to return
 the result on the original connection.
+
+.. _search_cut_statements:
 
 Search result limits and pair identity
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
