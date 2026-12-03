@@ -94,6 +94,12 @@ class TestServerCache(TestingBase):
             self.assertEqual(again.json(), legacy.json())
             self.assertEqual(log.read_text().count('cache STORE'), 1)
             self.assertEqual(client.get(url + '/' + '0' * 36, timeout=5).status_code, 404)
+            missing_id = 'deadbeef-abcd-4abc-8abc-abcdef123456'
+            for ticket in (missing_id, missing_id.upper(), missing_id.capitalize()):
+                with self.subTest(ticket=ticket):
+                    missing = client.get(f'{url}/{ticket}', timeout=5)
+                    self.assertEqual(missing.status_code, 404)
+                    self.assertEqual(missing.json(), {'error': 'Unknown or expired search job'})
             failure = client.post(url, params={'async': 1}, json=dict(payload, query_coords=True), timeout=5)
             self.assertEqual(failure.status_code, 400, failure.text)
             self.assertIn('Annotation does not support', failure.json()['error'])

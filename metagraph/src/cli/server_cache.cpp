@@ -2,6 +2,8 @@
 
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
+#include <algorithm>
+#include <cctype>
 #include <exception>
 #include <iomanip>
 #include <limits>
@@ -207,7 +209,9 @@ ServerQueryCache::Handle ServerQueryCache::acquire_job(const std::string &key, s
     return handle;
 }
 
-ServerQueryCache::Handle ServerQueryCache::find_job(const std::string &id) {
+ServerQueryCache::Handle ServerQueryCache::find_job(std::string id) {
+    std::transform(id.begin(), id.end(), id.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = jobs_.find(id);
     if (it == jobs_.end())

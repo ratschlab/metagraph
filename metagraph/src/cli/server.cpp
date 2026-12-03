@@ -656,7 +656,7 @@ int run_server(Config *config) {
             }, async ? &status : nullptr);
     };
 
-    server.resource["^/search/([0-9a-f-]{36})$"]["GET"] =
+    server.resource["^/search/([0-9a-fA-F-]{36})$"]["GET"] =
         [&](shared_ptr<HttpServer::Response> response, shared_ptr<HttpServer::Request> request) {
             auto handle = std::make_shared<ServerQueryCache::Handle>(
                     search_cache.find_job(request->path_match[1].str()));

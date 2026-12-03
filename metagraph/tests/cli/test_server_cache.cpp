@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <future>
@@ -66,7 +68,10 @@ TEST(ServerQueryCache, PollRunningJobAndRenewExpiredId) {
     std::string id, duplicate, other;
     auto producer = cache.acquire_job("first", 1, id);
     ASSERT_TRUE(producer.is_miss());
-    auto pending = cache.find_job(id);
+    std::string uppercase = id;
+    std::transform(uppercase.begin(), uppercase.end(), uppercase.begin(),
+                   [](unsigned char c) { return std::toupper(c); });
+    auto pending = cache.find_job(uppercase);
     ASSERT_TRUE(pending);
     EXPECT_FALSE(pending.ready());
     EXPECT_FALSE(cache.acquire_job("first", 1, duplicate).is_miss());
@@ -76,8 +81,11 @@ TEST(ServerQueryCache, PollRunningJobAndRenewExpiredId) {
     producer.set_result("done");
     EXPECT_TRUE(pending.ready());
     EXPECT_EQ(*pending.get(), "done");
+    EXPECT_EQ(cache.find_job(id).get(), pending.get());
+    EXPECT_EQ(cache.find_job(uppercase).get(), pending.get());
     ServerQueryCacheTestAccess::expire_job(cache, id);
     EXPECT_FALSE(cache.find_job(id));
+    EXPECT_FALSE(cache.find_job(uppercase));
     auto renewed = cache.acquire_job("first", 1, duplicate);
     EXPECT_NE(id, duplicate);
     ASSERT_FALSE(renewed.is_miss());
