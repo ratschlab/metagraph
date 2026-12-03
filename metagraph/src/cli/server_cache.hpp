@@ -76,6 +76,8 @@ class ServerQueryCache {
         // set_exception(). On a miss must be called only after
         // set_result/set_exception, otherwise it deadlocks the producer.
         ResultPtr get() const;
+        bool ready() const;
+        bool ready_by(std::chrono::steady_clock::time_point deadline) const;
 
         // Producer-only: publish the result (or thrown exception) to
         // all current and future waiters of this entry's shared_future.
@@ -120,6 +122,12 @@ class ServerQueryCache {
      */
     Handle acquire(const std::string &key);
 
+    // Reserve a retrieval ID and acquire the same entry used by synchronous
+    // callers. When all slots are running, an existing search can still
+    // return its result during the grace period (empty ID). A miss is refused.
+    Handle acquire_job(const std::string &key, size_t max_jobs, std::string &id);
+    Handle find_job(std::string id);
+
     // Diagnostics / tests.
     size_t size_bytes() const;
     size_t entry_count() const;
@@ -130,6 +138,8 @@ class ServerQueryCache {
 
     struct Entry {
         std::string key;
+        std::string job_id;
+        std::chrono::steady_clock::time_point published_at{};
         // Hinge of the dedup mechanism: producer publishes via promise,
         // every waiter (including late arrivals) reads via .get().
         ResultFuture future;
@@ -158,6 +168,7 @@ class ServerQueryCache {
     std::pair<std::shared_ptr<std::promise<ResultPtr>>, std::shared_ptr<Entry>>
         make_pending_entry(const std::string &key);
 
+    Handle acquire_locked(const std::string &key);
     void release_waiter(const std::shared_ptr<Entry> &entry);
     bool on_result_ready(const std::shared_ptr<Entry> &entry, size_t size);
     void discard(const std::shared_ptr<Entry> &entry);
@@ -173,6 +184,10 @@ class ServerQueryCache {
     std::unordered_map<std::string, std::shared_ptr<Entry>> map_;
     // LRU: front = MRU, back = LRU candidate.
     std::list<std::shared_ptr<Entry>> lru_;
+    std::unordered_map<std::string, std::shared_ptr<Entry>> jobs_;
+    // An oversized response can be collected even though it bypasses the LRU.
+    // Retain at most one such response for a polling client.
+    std::string oversized_job_;
     size_t total_size_bytes_ = 0;
 };
 

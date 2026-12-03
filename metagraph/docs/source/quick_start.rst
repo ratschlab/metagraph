@@ -955,6 +955,25 @@ fingerprint.
 The ID is deterministic public metadata. Treat it as an identifier, never as a credential.
 It is an output field. Existing request selectors keep their documented names and syntax.
 
+Fetching a search by job ID
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+For a long search, submit the usual JSON body to ``POST /search?async=1``.
+A cache-enabled server returns the result directly (HTTP 200) if it is ready
+within 15 seconds. Otherwise it returns HTTP 202 with a ``job_id``. Call
+``GET /search/{job_id}`` on the same index. HTTP 202 means the job is still
+running. HTTP 200 carries the usual search result. Keep the ID private.
+
+The server shares the calculation with identical synchronous or asynchronous
+requests. IDs expire five minutes after completion and may disappear earlier
+under cache pressure or after a restart. If the ID is unknown (HTTP 404),
+submit the original request again. When all job slots are running, the server
+returns HTTP 503 for a new search. An identical request can still collect an
+existing result within 15 seconds or receive its existing job ID.
+Servers with caching disabled and older servers return the synchronous result
+directly. Ordinary ``POST /search`` continues to return the result on the
+original connection.
+
 .. _search_cut_statements:
 
 Search result limits and pair identity
