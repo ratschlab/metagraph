@@ -17,6 +17,7 @@
 namespace mtg {
 namespace cli {
 
+static constexpr auto kJobRetention = std::chrono::minutes(5);
 
 // --- Handle -----------------------------------------------------------------
 
@@ -178,7 +179,7 @@ ServerQueryCache::Handle ServerQueryCache::acquire_job(const std::string &key, s
         auto published = it->second->published_at;
         if (published == std::chrono::steady_clock::time_point{}) {
             ++it;
-        } else if (now - published >= std::chrono::minutes(5)) {
+        } else if (now - published >= kJobRetention) {
             it = jobs_.erase(it);
         } else {
             if (oldest == jobs_.end() || published < oldest->second->published_at)
@@ -190,7 +191,7 @@ ServerQueryCache::Handle ServerQueryCache::acquire_job(const std::string &key, s
         }
     }
     auto cached = map_.find(key);
-    if (cached != map_.end() && jobs_.count(cached->second->job_id)) {
+    if (cached != map_.end() && jobs_.contains(cached->second->job_id)) {
         id = cached->second->job_id;
         return acquire_locked(key);
     }
@@ -220,7 +221,7 @@ ServerQueryCache::Handle ServerQueryCache::find_job(std::string id) {
         return {};
     auto entry = it->second;
     if (entry->published_at != std::chrono::steady_clock::time_point{}
-            && std::chrono::steady_clock::now() - entry->published_at >= std::chrono::minutes(5)) {
+            && std::chrono::steady_clock::now() - entry->published_at >= kJobRetention) {
         jobs_.erase(it);
         return {};
     }
