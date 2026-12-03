@@ -967,10 +967,12 @@ running. HTTP 200 carries the usual search result. Keep the ID private.
 The server shares the calculation with identical synchronous or asynchronous
 requests. IDs expire five minutes after completion and may disappear earlier
 under cache pressure or after a restart. If the ID is unknown (HTTP 404),
-submit the original request again. When all job slots are running, submission
-returns HTTP 503. Servers with caching disabled and older servers return the
-synchronous result directly. Ordinary ``POST /search`` continues to return
-the result on the original connection.
+submit the original request again. When all job slots are running, the server
+returns HTTP 503 for a new search. An identical request can still collect an
+existing result within 15 seconds or receive its existing job ID.
+Servers with caching disabled and older servers return the synchronous result
+directly. Ordinary ``POST /search`` continues to return the result on the
+original connection.
 
 .. _search_cut_statements:
 

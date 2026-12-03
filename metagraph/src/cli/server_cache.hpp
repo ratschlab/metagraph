@@ -123,7 +123,8 @@ class ServerQueryCache {
     Handle acquire(const std::string &key);
 
     // Reserve a retrieval ID and acquire the same entry used by synchronous
-    // callers. An empty handle means all job slots are running.
+    // callers. When all slots are running, an existing search can still
+    // return its result during the grace period (empty ID). A miss is refused.
     Handle acquire_job(const std::string &key, size_t max_jobs, std::string &id);
     Handle find_job(std::string id);
 

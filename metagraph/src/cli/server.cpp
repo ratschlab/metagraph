@@ -535,6 +535,7 @@ int run_server(Config *config) {
     };
     // Search coordinators wait on graphs_pool. A separate pool keeps GETs
     // serviceable while graph work is queued, including on a one-thread server.
+    static constexpr auto jobs_busy = R"({"code":"busy","error":"All search job slots are busy"})";
     const size_t max_jobs = 2 * num_server_threads;
     std::once_flag start_jobs;
     std::unique_ptr<ThreadPool> job_pool;
@@ -592,10 +593,11 @@ int run_server(Config *config) {
                         *handle_holder = search_cache.acquire_job(key, max_jobs, id);
                         if (!*handle_holder) {
                             status = SimpleWeb::StatusCode::server_error_service_unavailable;
-                            return R"({"code":"busy","error":"All search job slots are busy"})";
+                            return jobs_busy;
                         }
                         handle_holder->mark_protected();
-                        ticket["job_id"] = std::move(id);
+                        if (!id.empty())
+                            ticket["job_id"] = std::move(id);
                     } else {
                         *handle_holder = search_cache.acquire(key);
                     }
@@ -631,8 +633,13 @@ int run_server(Config *config) {
                         auto status = ready ? SimpleWeb::StatusCode::success_ok
                                             : SimpleWeb::StatusCode::success_accepted;
                         send_json_response(response, request, request_id, elapsed, [&] {
-                            return ready ? *handle_holder->get()
-                                         : Json::writeString(Json::StreamWriterBuilder(), ticket);
+                            if (ready)
+                                return *handle_holder->get();
+                            if (ticket.isNull()) {
+                                status = SimpleWeb::StatusCode::server_error_service_unavailable;
+                                return std::string(jobs_busy);
+                            }
+                            return Json::writeString(Json::StreamWriterBuilder(), ticket);
                         }, [handle_holder, ready](const SimpleWeb::error_code &ec) {
                             if (ready && !ec)
                                 handle_holder->mark_delivered();

@@ -92,6 +92,29 @@ TEST(ServerQueryCache, PollRunningJobAndRenewExpiredId) {
     EXPECT_EQ(*cache.find_job(duplicate).get(), "done");
 }
 
+TEST(ServerQueryCache, FullTicketTableStillServesExistingSearches) {
+    ServerQueryCache cache(4096);
+    std::string ticket, id;
+    auto running = cache.acquire_job("unrelated", 1, ticket);
+    auto producer = cache.acquire("shared");
+    id = ticket;
+    auto joined = cache.acquire_job("shared", 1, id);
+    ASSERT_TRUE(joined);
+    EXPECT_FALSE(joined.is_miss());
+    EXPECT_FALSE(joined.ready());
+    EXPECT_TRUE(id.empty());
+    producer.set_result("shared result");
+    EXPECT_EQ(*joined.get(), "shared result");
+    auto hit = cache.acquire_job("shared", 1, id);
+    ASSERT_TRUE(hit);
+    EXPECT_EQ(hit.get(), joined.get());
+    EXPECT_TRUE(id.empty());
+    EXPECT_FALSE(cache.acquire_job("new", 1, id));
+    EXPECT_FALSE(cache.contains("new"));
+    EXPECT_TRUE(cache.find_job(ticket));
+    running.set_result("unrelated result");
+}
+
 TEST(ServerQueryCache, GraceDeadlineUsesPublicationTime) {
     ServerQueryCache cache(4096);
     std::string id;

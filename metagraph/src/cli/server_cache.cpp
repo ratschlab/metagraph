@@ -195,8 +195,10 @@ ServerQueryCache::Handle ServerQueryCache::acquire_job(const std::string &key, s
         return acquire_locked(key);
     }
     if (jobs_.size() >= max_jobs) {
-        if (oldest == jobs_.end())
-            return {};
+        if (oldest == jobs_.end()) {
+            id.clear();
+            return cached == map_.end() ? Handle{} : acquire_locked(key);
+        }
         jobs_.erase(delivered != jobs_.end() ? delivered : oldest);
     }
     handle = acquire_locked(key);

@@ -1,6 +1,8 @@
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from uuid import UUID
+import os
 import threading
 import re
 import subprocess
@@ -43,13 +45,13 @@ class TestServerCache(TestingBase):
                     process.wait(timeout=10)
                     raise
 
-    def tiny_index(self):
+    def tiny_index(self, graph_options=''):
         root = Path(self.tempdir.name) / self._testMethodName
         root.mkdir()
         fasta = root / 'input.fa'
         fasta.write_text('>sample\nACGTACGTACGT\n')
         graph = root / 'graph.dbg'
-        self._build_graph(str(fasta), str(graph), 6, 'succinct')
+        self._build_graph(str(fasta), str(graph), 6, 'succinct', extra_params=graph_options)
         self._annotate_graph(str(fasta), str(graph), str(root / 'annotation'), 'column',
                              extra_params='--anno-label sample')
         return graph, root / 'annotation.column.annodbg'
@@ -107,6 +109,39 @@ class TestServerCache(TestingBase):
             fallback = client.post(url, params={'async': 1}, json=payload, timeout=10)
             self.assertEqual(fallback.status_code, 200)
             self.assertEqual(fallback.json(), legacy.json())
+
+    def test_poll_running_search_and_collect_its_result(self):
+        graph, annotation = self.tiny_index('--in-ram --mask-dummy')
+        indexes = graph.with_name('indexes.csv')
+        indexes.write_text(f'test,{graph},{annotation}\n')
+        payload = {'FASTA': '>slow\nACGTACGTACGT\n', 'in_ram': True}
+        with self.running_server(indexes, '--mmap', '--mem-cap-gb', '1') as (client, url, log):
+            # Hold the on-demand mask read until we have polled the issued ticket.
+            mask = graph.with_suffix('.edgemask')
+            original = mask.rename(mask.with_suffix('.saved'))
+            os.mkfifo(mask)
+            with os.fdopen(os.open(mask, os.O_RDONLY | os.O_NONBLOCK), 'rb'), mask.open('wb') as writer:
+                try:
+                    submit = client.post(url, params={'async': 1}, json=payload, timeout=30)
+                    self.assertEqual(submit.status_code, 202, submit.text)
+                    ticket = str(UUID(submit.json()['job_id']))
+                    urls = [f'{url}/{ticket}', f'{url}/{ticket.upper()}']
+                    for ticket_url in urls:
+                        pending = client.get(ticket_url, timeout=5)
+                        self.assertEqual(pending.status_code, 202, pending.text)
+                        self.assertEqual(pending.json(), {'status': 'running'})
+                finally:
+                    writer.write(original.read_bytes())
+                    original.replace(mask)
+
+            legacy = client.post(url, json=payload, timeout=10)
+            self.assertEqual(legacy.status_code, 200, legacy.text)
+            self.assertEqual(legacy.json()[0]['results'][0]['sample'], 'sample')
+            for ticket_url in urls:
+                result = client.get(ticket_url, timeout=5)
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertEqual(result.json(), legacy.json())
+            self.assertEqual(log.read_text().count('Loaded and searched graph'), 1)
 
     def test_identical_concurrent_requests_share_one_result(self):
         graph, annotation = self.tiny_index()
