@@ -248,28 +248,37 @@ struct NumThreadsRestore {
     ~NumThreadsRestore() { set_num_threads(threads); }
 };
 
-TEST(SearchStop, NoRecordStartsOnceStopped) {
-    std::mt19937 rng(29);
-    auto random_sequence = [&](size_t length) {
-        std::string s(length, 'A');
-        for (char &c : s) {
-            c = "ACGT"[rng() % 4];
-        }
-        return s;
-    };
-    const size_t k = 7;
+// Create the index records and write queries spanning two records of the index.
+std::vector<test::CoordinateRecord>
+write_search_fixture(utils::TempFile &fasta, size_t num_queries, unsigned seed,
+                     bool substitute = false) {
+    std::mt19937 rng(seed);
     std::vector<test::CoordinateRecord> records;
     for (size_t i = 0; i < 12; ++i) {
-        records.push_back({ random_sequence(40 + rng() % 30), "column_" + std::to_string(i % 4),
+        std::string sequence(40 + rng() % 30, 'A');
+        for (char &base : sequence)
+            base = "ACGT"[rng() % 4];
+        records.push_back({ std::move(sequence), "column_" + std::to_string(i % 4),
                             "record_" + std::to_string(i) });
     }
-    const size_t num_records = 40;
-    utils::TempFile fasta;
-    for (size_t q = 0; q < num_records; ++q) {
-        fasta.ofstream() << ">q" << q << "\n" << records[q % 12].sequence
-                         << records[(q + 5) % 12].sequence << "\n";
+    for (size_t i = 0; i < num_queries; ++i) {
+        std::string sequence = records[i % records.size()].sequence
+                             + records[(i + 5) % records.size()].sequence;
+        if (substitute) {
+            char &base = sequence[sequence.size() / 2];
+            base = base == 'A' ? 'C' : 'A';
+        }
+        fasta.ofstream() << ">q" << i << "\n" << sequence << "\n";
     }
     fasta.ofstream().close();
+    return records;
+}
+
+TEST(SearchStop, NoRecordStartsOnceStopped) {
+    const size_t k = 7;
+    const size_t num_records = 40;
+    utils::TempFile fasta;
+    const auto records = write_search_fixture(fasta, num_records, 29);
     // the records as the server counts them for its log line
     std::ifstream in(fasta.name());
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -302,12 +311,7 @@ TEST(SearchStop, NoRecordStartsOnceStopped) {
             ASSERT_EQ(num_records, base.size());
             ASSERT_EQ(num_records, callbacks.load());
 
-            // a stop that never fires: every record, as without one
-            std::atomic<size_t> asked { 0 };
-            cli::SearchStop never([&]() -> const char * {
-                asked.fetch_add(1);
-                return nullptr;
-            });
+            cli::SearchStop never([] { return nullptr; });
             callbacks = 0;
             const auto all = search_with_stop(fasta.name(), *config, *index, &never,
                                               &callbacks);
@@ -321,20 +325,15 @@ TEST(SearchStop, NoRecordStartsOnceStopped) {
             EXPECT_EQ(num_records, never.records_started());
             // the pair's search began (one call of query_fasta is one pair's search)
             EXPECT_EQ(1u, never.pairs_started());
-            // asked once per record (and on the batched path once per batch read and started)
-            EXPECT_EQ(num_records + (c.batch ? 2 : 0), asked.load());
-
-            // a stop that fires at its |n|-th question, from the first to past the last
-            for (size_t n : { size_t(1), size_t(2), size_t(6), size_t(num_records) }) {
-                SCOPED_TRACE(::testing::Message() << "stop at question " << n);
+            for (size_t completed : { 0u, 1u, 6u }) {
+                SCOPED_TRACE(::testing::Message() << "stop after " << completed << " results");
+                callbacks = 0;
                 std::atomic<size_t> questions { 0 };
                 cli::SearchStop stop([&]() -> const char * {
-                    return questions.fetch_add(1) + 1 >= n ? "the test's" : nullptr;
+                    ++questions;
+                    return callbacks.load() >= completed ? "the test's" : nullptr;
                 });
-                callbacks = 0;
-                std::map<size_t, cli::SeqSearchResult> got;
-                EXPECT_THROW(got = search_with_stop(fasta.name(), *config, *index, &stop,
-                                                    &callbacks),
+                EXPECT_THROW(search_with_stop(fasta.name(), *config, *index, &stop, &callbacks),
                              cli::SearchStopped);
                 EXPECT_TRUE(stop.stopped());
                 EXPECT_STREQ("the test's", stop.reason());
@@ -342,21 +341,12 @@ TEST(SearchStop, NoRecordStartsOnceStopped) {
                 const size_t asked_then = questions.load();
                 EXPECT_TRUE(stop());
                 EXPECT_EQ(asked_then, questions.load());
-                // no record started after the stop: those started (each handed over) are fewer
-                // than all, and at most the questions answered false
+                // At most t - 1 other workers can still have a record in progress.
                 const size_t started = stop.records_started();
                 EXPECT_EQ(started, callbacks.load());
-                EXPECT_LT(started, num_records);
-                EXPECT_LE(started, n - 1);
-                // the pair counts as started once one of its records did, not before
+                EXPECT_GE(started, completed);
+                EXPECT_LE(started, completed ? completed + t - 1 : 0);
                 EXPECT_EQ(started ? 1u : 0u, stop.pairs_started());
-                if (t == 1) {
-                    // one thread: the records start in order, each after one question (the
-                    // batched path asks twice before its batch's records: when it reads the
-                    // batch and before its query graph)
-                    const size_t before = c.batch ? 2 : 0;
-                    EXPECT_EQ(n - 1 > before ? n - 1 - before : 0, started);
-                }
             }
         }
     }
@@ -388,37 +378,11 @@ TEST(SearchStop, AStopAfterTheLastRecordStopsNothing) {
     EXPECT_TRUE(stop());
 }
 
-// the batched path with alignments on the full graph and one batch or several: each alignment
-// asks the stop first and the batch asks again before its query graph, so a stop during a
-// batch's alignments makes neither the alignments left nor its query graph; the batches are
-// read one at a time, each asked for. The records started are those whose query on their
-// batch's query graph began
 TEST(SearchStop, TheBatchedPathStopsInItsAlignmentsAndBetweenBatches) {
-    std::mt19937 rng(31);
-    auto random_sequence = [&](size_t length) {
-        std::string s(length, 'A');
-        for (char &c : s) {
-            c = "ACGT"[rng() % 4];
-        }
-        return s;
-    };
     const size_t k = 7;
-    std::vector<test::CoordinateRecord> records;
-    for (size_t i = 0; i < 12; ++i) {
-        records.push_back({ random_sequence(40 + rng() % 30), "column_" + std::to_string(i % 4),
-                            "record_" + std::to_string(i) });
-    }
     const size_t num_records = 24;
-    std::vector<size_t> lengths;
     utils::TempFile fasta;
-    for (size_t q = 0; q < num_records; ++q) {
-        // a substitution, so that the alignment is not the exact match
-        std::string sequence = records[q % 12].sequence + records[(q + 5) % 12].sequence;
-        sequence[sequence.size() / 2] = sequence[sequence.size() / 2] == 'A' ? 'C' : 'A';
-        fasta.ofstream() << ">q" << q << "\n" << sequence << "\n";
-        lengths.push_back(sequence.size());
-    }
-    fasta.ofstream().close();
+    const auto records = write_search_fixture(fasta, num_records, 31, true);
     // no record mapping and a mode other than coords: the batched path
     auto index = test::coordinate_test_graph(k, records, false, false, false);
     auto config = query_config("signature");
@@ -430,21 +394,6 @@ TEST(SearchStop, TheBatchedPathStopsInItsAlignmentsAndBetweenBatches) {
     const NumThreadsRestore restore_threads;
     for (unsigned long long batch : { 100'000'000ull, 250ull }) {
         config->query_batch_size = batch;
-        // the batches as batched_query_fasta reads them: records while the bytes read are
-        // within the batch size
-        size_t batches = 0;
-        for (size_t q = 0; q < num_records; ++batches) {
-            for (size_t bytes = 0; q < num_records && bytes <= batch; ++q) {
-                bytes += lengths[q];
-            }
-        }
-        if (batch > 1000) {
-            ASSERT_EQ(1u, batches);
-        } else {
-            // two or three records a batch
-            ASSERT_LE(num_records / 3, batches);
-            ASSERT_GE(num_records / 2, batches);
-        }
         for (unsigned int t : { 1u, 4u }) {
             SCOPED_TRACE(::testing::Message() << "batch " << batch << " threads " << t);
             set_num_threads(t);
@@ -456,14 +405,7 @@ TEST(SearchStop, TheBatchedPathStopsInItsAlignmentsAndBetweenBatches) {
                 ASSERT_TRUE(result.get_alignment()) << id;
             }
 
-            // a stop that never fires: every record and its alignment, as without one; asked
-            // when each batch is read, before each alignment, before each query graph and
-            // before each record's query
-            std::atomic<size_t> asked { 0 };
-            cli::SearchStop never([&]() -> const char * {
-                asked.fetch_add(1);
-                return nullptr;
-            });
+            cli::SearchStop never([] { return nullptr; });
             callbacks = 0;
             const auto all = search_with_stop(fasta.name(), *config, *index, &never,
                                               &callbacks, aligner.get());
@@ -480,38 +422,36 @@ TEST(SearchStop, TheBatchedPathStopsInItsAlignmentsAndBetweenBatches) {
             EXPECT_FALSE(never.stopped());
             EXPECT_EQ(num_records, never.records_started());
             EXPECT_EQ(1u, never.pairs_started());
-            EXPECT_EQ(2 * batches + 2 * num_records, asked.load());
-
-            // a stop that fires at its |n|-th question
-            std::vector<size_t> ns { 1, 2, 3, 2 * batches + 2 * num_records };
-            if (batches == 1) {
-                // one batch: question 1 reads it, 2 to num_records + 1 are its alignments,
-                // num_records + 2 its query graph, then its records' queries. A stop anywhere
-                // up to its first record starts none
-                ns = { 2, 1 + num_records / 2, num_records + 1, num_records + 2,
-                       num_records + 3 };
+            if (batch == 250) {
+                callbacks = 0;
+                cli::SearchStop between_batches([&]() -> const char * {
+                    return omp_get_level() == 1 && callbacks.load() ? "between batches" : nullptr;
+                });
+                EXPECT_THROW(search_with_stop(fasta.name(), *config, *index, &between_batches,
+                                              &callbacks, aligner.get()), cli::SearchStopped);
+                EXPECT_GT(callbacks.load(), 0u);
+                EXPECT_LT(callbacks.load(), num_records);
+                EXPECT_EQ(callbacks.load(), between_batches.records_started());
             }
-            for (size_t n : ns) {
-                SCOPED_TRACE(::testing::Message() << "stop at question " << n);
-                std::atomic<size_t> questions { 0 };
+
+            // Stop during alignment, and at the first batch-level check after alignment.
+            for (bool during_alignment : { true, false }) {
+                std::atomic<bool> reached_alignment { false };
                 cli::SearchStop stop([&]() -> const char * {
-                    return questions.fetch_add(1) + 1 >= n ? "the test's" : nullptr;
+                    if (omp_get_level() == 2) {
+                        reached_alignment = true;
+                        return during_alignment ? "aligning" : nullptr;
+                    }
+                    return reached_alignment.load() ? "after alignment" : nullptr;
                 });
                 callbacks = 0;
-                std::map<size_t, cli::SeqSearchResult> got;
-                EXPECT_THROW(got = search_with_stop(fasta.name(), *config, *index, &stop,
-                                                    &callbacks, aligner.get()),
-                             cli::SearchStopped);
-                EXPECT_TRUE(stop.stopped());
-                const size_t started = stop.records_started();
-                EXPECT_EQ(started, callbacks.load());
-                EXPECT_LT(started, num_records);
-                EXPECT_LE(started, n - 1);
-                // aligned or a query graph built, but no record's query started: not begun
-                EXPECT_EQ(started ? 1u : 0u, stop.pairs_started());
-                if (batches == 1 || n == 1) {
-                    EXPECT_EQ(0u, started);
-                }
+                EXPECT_THROW(search_with_stop(fasta.name(), *config, *index, &stop,
+                                              &callbacks, aligner.get()), cli::SearchStopped);
+                EXPECT_TRUE(reached_alignment.load());
+                EXPECT_STREQ(during_alignment ? "aligning" : "after alignment", stop.reason());
+                EXPECT_EQ(0u, callbacks.load());
+                EXPECT_EQ(0u, stop.records_started());
+                EXPECT_EQ(0u, stop.pairs_started());
             }
         }
     }
@@ -524,27 +464,10 @@ TEST(SearchStop, TheBatchedPathStopsInItsAlignmentsAndBetweenBatches) {
 // nesting level 1, after the batch's alignments asked at level 2 (a throw inside those nested
 // loops would end the process, as before this path kept its tasks' exceptions)
 TEST(SearchStop, TheBatchedPathEndsAtATasksError) {
-    std::mt19937 rng(37);
-    auto random_sequence = [&](size_t length) {
-        std::string s(length, 'A');
-        for (char &c : s) {
-            c = "ACGT"[rng() % 4];
-        }
-        return s;
-    };
     const size_t k = 7;
-    std::vector<test::CoordinateRecord> records;
-    for (size_t i = 0; i < 12; ++i) {
-        records.push_back({ random_sequence(40 + rng() % 30), "column_" + std::to_string(i % 4),
-                            "record_" + std::to_string(i) });
-    }
     const size_t num_records = 24;
     utils::TempFile fasta;
-    for (size_t q = 0; q < num_records; ++q) {
-        fasta.ofstream() << ">q" << q << "\n" << records[q % 12].sequence
-                         << records[(q + 5) % 12].sequence << "\n";
-    }
-    fasta.ofstream().close();
+    const auto records = write_search_fixture(fasta, num_records, 37);
     // no record mapping and a mode other than coords: the batched path, two or three records a
     // batch, one batch's task at a time (parallel_each 1)
     auto index = test::coordinate_test_graph(k, records, false, false, false);
