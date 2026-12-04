@@ -1244,13 +1244,22 @@ size_t batched_query_fasta(seq_io::FastaParser &fasta_parser,
                            const std::function<void(const SeqSearchResult &)> &callback,
                            const Config &config,
                            const graph::AnnotatedDBG &anno_graph,
-                           const graph::align::DBGAlignerConfig *aligner_config);
+                           const graph::align::DBGAlignerConfig *aligner_config,
+                           SearchStop *stop);
+
+size_t count_query_records(const std::string &fasta, bool forward_and_reverse) {
+    size_t records = 0;
+    seq_io::read_fasta_from_string(fasta, [&](seq_io::kseq_t *) { ++records; },
+                                   forward_and_reverse);
+    return records;
+}
 
 size_t query_fasta(const std::string &file,
                    const std::function<void(const SeqSearchResult &)> &callback,
                    const Config &config,
                    const graph::AnnotatedDBG &anno_graph,
-                   const graph::align::DBGAlignerConfig *aligner_config) {
+                   const graph::align::DBGAlignerConfig *aligner_config,
+                   SearchStop *stop) {
     logger->trace("Parsing sequences from file '{}'", file);
 
     seq_io::FastaParser fasta_parser(file, config.forward_and_reverse);
@@ -1285,7 +1294,8 @@ size_t query_fasta(const std::string &file,
     if (config.query_batch_size) {
         if (config.query_mode != COORDS && !anno_graph.get_coord_to_header()) {
             // Construct a query graph and query against it
-            return batched_query_fasta(fasta_parser, callback, config, anno_graph, aligner_config);
+            return batched_query_fasta(fasta_parser, callback, config, anno_graph, aligner_config,
+                                       stop);
         } else {
             // TODO: Implement batch mode for query_coords queries
             logger->warn("Querying coordinates in batch mode is currently not supported. Querying sequentially...");
@@ -1300,10 +1310,20 @@ size_t query_fasta(const std::string &file,
     // rethrow it to the caller, which a server reports per request
     std::exception_ptr error;
     std::mutex error_mutex;
+    // the records whose work started (a /search's stop)
+    std::atomic<size_t> started { 0 };
     ThreadPool thread_pool(get_num_threads(), 1000);
     for (const seq_io::kseq_t &kseq : fasta_parser) {
+        // once stopped, the rest of the body is not read (the flag only: the tasks ask)
+        if (stop && stop->stopped())
+            break;
         thread_pool.enqueue([&](QuerySequence &sequence) {
             try {
+                // a /search whose client is gone starts no further record: asked before the
+                // record's work (the records running finish)
+                if (stop && (*stop)())
+                    return;
+                started.fetch_add(1, std::memory_order_relaxed);
                 // Callback with the SeqSearchResult
                 callback(query_sequence(std::move(sequence), anno_graph,
                                         config, aligner_config));
@@ -1317,6 +1337,16 @@ size_t query_fasta(const std::string &file,
     }
     // wait while all threads finish processing the current file
     thread_pool.join();
+    if (stop) {
+        const size_t records_started = started.load(std::memory_order_relaxed);
+        stop->note_records_started(records_started);
+        // the pair's search began once one of its records started
+        if (records_started)
+            stop->note_pair_started();
+        // stopped: whatever the records raised, nobody is answered
+        if (stop->stopped())
+            throw SearchStopped();
+    }
     if (error)
         std::rethrow_exception(error);
 
@@ -1327,7 +1357,8 @@ size_t batched_query_fasta(seq_io::FastaParser &fasta_parser,
                            const std::function<void(const SeqSearchResult &)> &callback,
                            const Config &config,
                            const graph::AnnotatedDBG &anno_graph,
-                           const graph::align::DBGAlignerConfig *aligner_config) {
+                           const graph::align::DBGAlignerConfig *aligner_config,
+                           SearchStop *stop) {
     auto it = fasta_parser.begin();
     auto end = fasta_parser.end();
 
@@ -1338,10 +1369,36 @@ size_t batched_query_fasta(seq_io::FastaParser &fasta_parser,
 
     size_t parallel_each = std::max<size_t>(1, config.parallel_each);
     size_t threads_per_batch = std::max<size_t>(1, get_num_threads() / parallel_each);
+    // an exception must not leave an OpenMP task (it ends the process), so the batch task's
+    // own code keeps the first one it raises (a stop's SearchStopped among them), rethrown once
+    // the parallel region has ended. Once one is kept, no further batch is read and a batch's
+    // task not yet begun does nothing, so that the error is rethrown promptly. An exception
+    // raised inside the nested parallel loops below
+    // (align_sequence, query_sequence, the callback) is not caught here: it still leaves a
+    // parallel region and ends the process, as before
+    std::mutex error_mutex;
+    std::exception_ptr error;
+    std::atomic<bool> failed { false };
+    auto keep_error = [&](std::exception_ptr e) {
+        std::lock_guard<std::mutex> lock(error_mutex);
+        if (!error)
+            error = std::move(e);
+        failed.store(true, std::memory_order_release);
+    };
+    // the records whose query on their batch's query graph started (a /search's stop; an
+    // alignment on the full graph or a query graph built counts no record)
+    std::atomic<size_t> started { 0 };
     omp_set_max_active_levels(2);
     #pragma omp parallel num_threads(parallel_each)
     #pragma omp single
     while (it != end) {
+        // a batch's task failed: no further batch is read
+        if (failed.load(std::memory_order_acquire))
+            break;
+        // nor once a /search's client is gone (a batch running skips the records it has not
+        // started; one still aligning skips its query graph)
+        if (stop && (*stop)())
+            break;
         uint64_t num_bytes_read = 0;
 
         // A generator that can be called multiple times until all sequences
@@ -1357,7 +1414,10 @@ size_t batched_query_fasta(seq_io::FastaParser &fasta_parser,
 
         #pragma omp task firstprivate(seq_batch_p, num_bytes_read) shared(callback)
         {
-            std::unique_ptr<std::vector<QuerySequence>> seq_batch(seq_batch_p);
+          std::unique_ptr<std::vector<QuerySequence>> seq_batch(seq_batch_p);
+          // a task begun after another batch's task failed does nothing (the tasks may run
+          // after the loop has read several batches)
+          if (!failed.load(std::memory_order_acquire)) try {
             Timer batch_timer;
             std::vector<Alignment> alignments_batch;
             // Align sequences ahead of time on full graph if we don't have batch_align
@@ -1368,6 +1428,10 @@ size_t batched_query_fasta(seq_io::FastaParser &fasta_parser,
 
                 #pragma omp parallel for num_threads(threads_per_batch) schedule(dynamic)
                 for (size_t i = 0; i < seq_batch->size(); ++i) {
+                    // no alignment starts once a /search stopped (asked as before each
+                    // record's query)
+                    if (stop && (*stop)())
+                        continue;
                     // Set alignment for this seq_batch
                     alignments_batch[i] = align_sequence(&(*seq_batch)[i].sequence,
                                                          anno_graph.get_graph(), *aligner_config);
@@ -1375,6 +1439,11 @@ size_t batched_query_fasta(seq_io::FastaParser &fasta_parser,
                 logger->trace("Sequences alignment took {} sec", batch_timer.elapsed());
                 batch_timer.reset();
             }
+
+            // nor the batch's query graph (the throw ends the task; the stop is raised after
+            // the parallel region, whatever was kept)
+            if (stop && (*stop)())
+                throw SearchStopped();
 
             // Construct the query graph for this batch
             auto query_graph = construct_query_graph(
@@ -1394,6 +1463,10 @@ size_t batched_query_fasta(seq_io::FastaParser &fasta_parser,
 
             #pragma omp parallel for num_threads(threads_per_batch) schedule(dynamic)
             for (size_t i = 0; i < seq_batch->size(); ++i) {
+                // and before each record's query, as query_fasta's tasks ask
+                if (stop && (*stop)())
+                    continue;
+                started.fetch_add(1, std::memory_order_relaxed);
                 SeqSearchResult search_result
                     = query_sequence(std::move((*seq_batch)[i]), *query_graph, config,
                                      config.batch_align ? aligner_config : NULL);
@@ -1413,10 +1486,26 @@ size_t batched_query_fasta(seq_io::FastaParser &fasta_parser,
                           threads_per_batch,
                           query_time, query_graph_construction + query_time,
                           num_bytes_read / (query_graph_construction + query_time));
+          } catch (...) {
+            keep_error(std::current_exception());
+          }
         }
 
         num_bp += num_bytes_read;
     }
+    if (stop) {
+        const size_t records_started = started.load(std::memory_order_relaxed);
+        stop->note_records_started(records_started);
+        // the pair's search began once the query of one of its records started
+        if (records_started)
+            stop->note_pair_started();
+        // stopped: whatever the batches raised (their SearchStopped among them), nobody is
+        // answered
+        if (stop->stopped())
+            throw SearchStopped();
+    }
+    if (error)
+        std::rethrow_exception(error);
 
     return num_bp;
 }

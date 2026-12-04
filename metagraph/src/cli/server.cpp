@@ -36,8 +36,11 @@ using namespace mtg::graph;
 using HttpServer = SimpleWeb::Server<SimpleWeb::HTTP>;
 
 
+// With |stop| (the request's: its client gone) no record starts once it answered true, and
+// SearchStopped is thrown once the records running have finished
 Json::Value process_search_request(const SearchRequest &request,
-                                   const graph::AnnotatedDBG &anno_graph) {
+                                   const graph::AnnotatedDBG &anno_graph,
+                                   SearchStop *stop = nullptr) {
     const auto &config = request.config;
 
     // Throw client an error if they try to query coordinates/kmer-counts on unsupported indexes
@@ -78,7 +81,7 @@ Json::Value process_search_request(const SearchRequest &request,
             std::lock_guard<std::mutex> lock(result_mutex);
             search_results.emplace_back(std::move(result));
         },
-        config, anno_graph, aligner_config.get()
+        config, anno_graph, aligner_config.get(), stop
     );
 
     // Ensure JSON results are sorted by their ID
@@ -413,13 +416,26 @@ int run_server(Config *config) {
                 // Cache miss: run the search, publish the result. If the
                 // compute throws, propagate the exception to any duplicate
                 // waiters via set_exception() before re-throwing.
+                // The request's stop: once its client is gone, no further record, batch or
+                // pair starts (a record running finishes; a batch or pair running skips the
+                // records it has not started) and nothing is written. With the result cache (a
+                // handle) a client gone stops nothing: the request computes to its end and
+                // stores its answer (if it fits), so that the client's retry is a hit while the
+                // cache retains it
+                SearchStop stop([&, r = request.get()]() -> const char * {
+                    if (handle_holder)
+                        return nullptr;
+                    return client_gone(*r) ? "client gone" : nullptr;
+                });
                 Json::Value result;
                 try {
+                  try {
                     if (!config->fnames.size()) {
                         logger->trace("Request {}: Started querying graph {}, in total graphs being queried at the moment: {}",
                                       request_id, config->infbase, graphs_being_queried.fetch_add(1) + 1);
                         try {
-                            result = process_search_request(search_request, *anno_graph.get());
+                            result = process_search_request(search_request, *anno_graph.get(),
+                                                            &stop);
                         } catch (...) {
                             graphs_being_queried--;
                             throw;
@@ -444,6 +460,15 @@ int run_server(Config *config) {
                         for (const auto &name : graphs_to_query) {
                             for (const auto &[graph_fname, anno_fname] : indexes[name]) {
                                 futures.push_back(graphs_pool.enqueue([&,config,name=name,graph_fname=graph_fname,anno_fname=anno_fname]() {
+                                    // a pair of a stopped request does not start (nothing
+                                    // waited for, loaded or searched); asked under a try as
+                                    // the rest of the task (a throw fails the request alone)
+                                    try {
+                                        if (stop())
+                                            return std::exception_ptr();
+                                    } catch (...) {
+                                        return std::current_exception();
+                                    }
                                     logger->trace("Request {}: Started querying graph {}. In total graphs being queried at the moment: {}",
                                                   request_id, graph_fname, graphs_being_queried.fetch_add(1) + 1);
                                     size_t index_size_reserved = 0;
@@ -472,14 +497,30 @@ int run_server(Config *config) {
                                         }
                                         Timer timer;
                                         if (in_ram) {
+                                            // the wait for the memory is abandoned once the
+                                            // request stops: the stop is asked every 100 ms
+                                            // while it waits (without the lock), and once more
+                                            // after a wait, with the memory taken (given back
+                                            // by the throw)
+                                            bool waited = false;
                                             {
                                                 std::unique_lock<std::mutex> lock(space_mutex);
-                                                space_cv.wait(lock, [&]() {
-                                                    return memory_left >= index_size;
-                                                });
+                                                while (memory_left < index_size) {
+                                                    waited = true;
+                                                    lock.unlock();
+                                                    const bool stopped = stop();
+                                                    lock.lock();
+                                                    if (stopped)
+                                                        throw SearchStopped();
+                                                    if (memory_left >= index_size)
+                                                        break;
+                                                    space_cv.wait_for(lock, std::chrono::milliseconds(100));
+                                                }
                                                 memory_left -= index_size;
                                             }
                                             index_size_reserved = index_size;
+                                            if (waited && stop())
+                                                throw SearchStopped();
                                             logger->trace("Request {}: Loading graph {} of size {} GB to RAM...",
                                                           request_id, graph_fname, index_size / 1e9);
                                             timer.reset();
@@ -488,12 +529,16 @@ int run_server(Config *config) {
                                             config_copy.infbase_annotators = { anno_fname };
                                             index_loaded = initialize_annotated_dbg(config_copy);
                                             index = index_loaded.get();
+                                            // asked again after the load: a search not begun
+                                            if (stop())
+                                                throw SearchStopped();
                                         } else {
                                             index = graphs_cache.at({ graph_fname, anno_fname }).get();
                                         }
 
                                         const auto &pair_id = pair_ids.at({ name, graph_fname, anno_fname });
-                                        auto json = process_search_request(search_request, *index);
+                                        auto json = process_search_request(search_request, *index,
+                                                                           &stop);
                                         for (auto &sequence : json) {
                                             // Pair identity must accompany both the rows and their cut.
                                             for (const char *field : {"results", "cuts"}) {
@@ -540,11 +585,37 @@ int run_server(Config *config) {
                                 }));
                             }
                         }
+                        // every pair's task ended (as PendingQueries waits for them): a stopped
+                        // request is stopped whatever its pairs raised; otherwise the first
+                        // failing pair in pair order
+                        std::exception_ptr failed;
                         for (auto &future : futures) {
-                            if (auto ex = future.get())
-                                std::rethrow_exception(ex);
+                            if (auto ex = future.get(); ex && !failed)
+                                failed = ex;
                         }
+                        if (stop.stopped())
+                            throw SearchStopped();
+                        if (failed)
+                            std::rethrow_exception(failed);
                     }
+                  } catch (const SearchStopped &) {
+                    // stopped: nothing is written (ClientGone; process_request logs this text
+                    // as "Request <id>: <text>; no response written"). Why (the reason the
+                    // stop answered first) and how far it got: the most records any pair
+                    // started of the request's records (counted here, on this path only: the
+                    // search read no further), and the pairs whose search began (one of their
+                    // records started; query_fasta notes them)
+                    size_t num_pairs = 0;
+                    for (const auto &name : graphs_to_query)
+                        num_pairs += indexes.at(name).size();
+                    const char *why = stop.reason();
+                    throw ClientGone(fmt::format(
+                            "{}, /search stopped: {} of {} records started, {} of {} pairs "
+                            "started", why ? why : "client gone", stop.records_started(),
+                            count_query_records(search_request.fasta,
+                                                search_request.config.forward_and_reverse),
+                            stop.pairs_started(), config->fnames.empty() ? 1 : num_pairs));
+                  }
                 } catch (...) {
                     if (handle_holder)
                         handle_holder->set_exception(std::current_exception());
