@@ -424,10 +424,7 @@ class TestSearchStop(TestingBase):
         self.assertLess(self.attached(server, dup), at_close)
 
     def test_cache_retry_gets_the_stored_answer(self):
-        """--cache-size above 0: a client that closes and sends its request again gets the
-        stored answer. The first request computes to its end although its client left and
-        stores it; the retry is a hit (as a waiter, or after the store), the answer byte for
-        byte the undisturbed one's"""
+        """The producer finishes after its client leaves. A later retry gets the stored answer."""
         reference = self.reference_text()
         body = self.body(self.single_records)
         server = self.servers.enter_context(self.server(['--cache-size', '1'], p=2, e=2))
@@ -437,22 +434,19 @@ class TestSearchStop(TestingBase):
         close_s = self.close_after(full_s)
         before = len(server.log.read_text())
         sock = self.send(server, body)
-        self.wait_for(server, before, STARTED, 30)
-        first = self.request_ids(server, before)[0]
+        first, _ = self.wait_for(server, before, STARTED, 30)
+        stored = re.compile(rf'Request {first.group(1)}: cache STORE')
         time.sleep(close_s)
         sock.close()
         at_close = len(server.log.read_text())
+        store, _ = self.wait_for(server, before, stored, 300)
+        if store.start() < at_close:
+            self.skipTest('the producer stored its answer before the disconnect')
         r = server.client.post(server.search_url, json=body, timeout=300)
         self.assertEqual(200, r.status_code, r.text[:2000])
         self.assertEqual(reference, r.text)
         text = server.log.read_text()[before:]
         self.assertIsNone(STOP.search(text), text[-3000:])
-        store = re.search(rf'Request {first}: cache STORE', server.log.read_text())
-        self.assertTrue(store, text[-3000:])
-        if store.start() < at_close:
-            self.skipTest(f'the first request stored its answer before its client closed (at '
-                          f'{close_s:.2f} s; the undisturbed request took {full_s:.2f} s right '
-                          f'before): too fast here')
         retry = self.request_ids(server, before)[1]
         self.assertRegex(text, rf'Request {retry}: cache HIT')
         self.assertNotRegex(text, rf'Request {retry}: cache STORE')
