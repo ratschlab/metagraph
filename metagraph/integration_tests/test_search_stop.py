@@ -91,7 +91,7 @@ class Server:
                 try:
                     if requests.get(self.url('stats'), timeout=10).status_code == 200:
                         return
-                except requests.exceptions.ConnectionError:
+                except requests.exceptions.RequestException:
                     pass
             time.sleep(0.1)
         self.stop()

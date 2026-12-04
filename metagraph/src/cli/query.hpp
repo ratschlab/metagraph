@@ -200,7 +200,7 @@ class SearchStop {
             return true;
         const char *reason = predicate_ ? predicate_() : nullptr;
         if (!reason)
-            return false;
+            return stopped();  // another thread may have stopped it meanwhile
         // the first reason answered (two threads may ask at once)
         const char *none = nullptr;
         reason_.compare_exchange_strong(none, reason, std::memory_order_acq_rel);

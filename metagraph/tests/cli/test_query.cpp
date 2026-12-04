@@ -241,6 +241,13 @@ search_with_stop(const std::string &fasta, const cli::Config &config,
     return results;
 }
 
+// the threads' count of the process, restored when it leaves the scope (also when an
+// ASSERT_* returns early from the test)
+struct NumThreadsRestore {
+    const unsigned int threads = get_num_threads();
+    ~NumThreadsRestore() { set_num_threads(threads); }
+};
+
 TEST(SearchStop, NoRecordStartsOnceStopped) {
     std::mt19937 rng(29);
     auto random_sequence = [&](size_t length) {
@@ -269,7 +276,7 @@ TEST(SearchStop, NoRecordStartsOnceStopped) {
     ASSERT_EQ(num_records, cli::count_query_records(text, false));
     ASSERT_EQ(2 * num_records, cli::count_query_records(text, true));
 
-    const unsigned int threads = get_num_threads();
+    const NumThreadsRestore restore_threads;
     // the sequential path (a record mapping; query_coords) and the batched one (no record
     // mapping, a mode other than coords): one batch, its records queried after its graph
     struct Case {
@@ -353,7 +360,6 @@ TEST(SearchStop, NoRecordStartsOnceStopped) {
             }
         }
     }
-    set_num_threads(threads);
 }
 
 // a stop that would fire only after every record has started is never asked again by
@@ -421,7 +427,7 @@ TEST(SearchStop, TheBatchedPathStopsInItsAlignmentsAndBetweenBatches) {
     const auto aligner = std::make_unique<graph::align::DBGAlignerConfig>(
             cli::initialize_aligner_config(*config, index->get_graph()));
 
-    const unsigned int threads = get_num_threads();
+    const NumThreadsRestore restore_threads;
     for (unsigned long long batch : { 100'000'000ull, 250ull }) {
         config->query_batch_size = batch;
         // the batches as batched_query_fasta reads them: records while the bytes read are
@@ -509,7 +515,6 @@ TEST(SearchStop, TheBatchedPathStopsInItsAlignmentsAndBetweenBatches) {
             }
         }
     }
-    set_num_threads(threads);
 }
 
 // The batched path: an exception raised by a batch task's own code — here the stop's predicate,
@@ -551,7 +556,7 @@ TEST(SearchStop, TheBatchedPathEndsAtATasksError) {
     const auto aligner = std::make_unique<graph::align::DBGAlignerConfig>(
             cli::initialize_aligner_config(*config, index->get_graph()));
 
-    const unsigned int threads = get_num_threads();
+    const NumThreadsRestore restore_threads;
     for (unsigned int t : { 1u, 4u }) {
         SCOPED_TRACE(::testing::Message() << "threads " << t);
         set_num_threads(t);
@@ -592,7 +597,6 @@ TEST(SearchStop, TheBatchedPathEndsAtATasksError) {
         EXPECT_EQ(0u, stop.records_started());
         EXPECT_EQ(0u, stop.pairs_started());
     }
-    set_num_threads(threads);
 }
 
 } // namespace
