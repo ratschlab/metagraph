@@ -94,7 +94,8 @@ bool client_gone(const HttpServer::Request &request) {
 }
 
 // Queued bytes can hide a FIN or the server's own shutdown from MSG_PEEK.
-// A half-closed client can still read. Cache-off searches treat its FIN as cancellation.
+// A half-closed client can still read. Cache-off searches suppress the response
+// only if a stop check observes the FIN before all work has started.
 // SYN_RECV can be live with TCP Fast Open.
 static bool tcp_peer_finished(int fd) {
 #if defined(__linux__)

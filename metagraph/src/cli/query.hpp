@@ -176,8 +176,9 @@ class SeqSearchResult {
 
 
 /**
- * Workers share the first cancellation reason and finish records already running.
- * A reason returned by the predicate must stay valid for the lifetime of this object.
+ * Workers check before each graph pair, batch, batch alignment, query graph, and record.
+ * Once a check observes cancellation, the worker skips that work. Records already running finish.
+ * The first cancellation reason is shared and must stay valid for the lifetime of this object.
  * Progress counts pairs that started a record and the most records started by any pair.
  */
 class SearchStop {
@@ -187,7 +188,7 @@ class SearchStop {
     SearchStop(const SearchStop &) = delete;
     SearchStop& operator=(const SearchStop &) = delete;
 
-    // Poll until a worker records a reason.
+    // Return whether to stop, polling the predicate at most once per call.
     bool operator()() {
         if (stopped())
             return true;
@@ -249,7 +250,8 @@ enum QueryMode {
  * @param anno_graph    annotated de Bruijn graph
  * @param aligner_config alignment config
  * @param stop          optional cancellation state shared by the request workers
- * @throws SearchStopped if cancellation was observed
+ * @throws SearchStopped if cancellation was observed, even if a worker also failed.
+ *                       Progress is recorded before throwing.
  *
  * @return the number of base pairs (characters) in query file
  */
