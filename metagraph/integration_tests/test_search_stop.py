@@ -11,8 +11,8 @@ end and stores its answer, so that the client's retry is a hit.
 
 The fixture is slow by construction: a telomere-like pair (50 records each holding (CCCTAA)n, so
 that each repeat k-mer has about 330 coordinates in every record) searched with many records of
-the repeat, query_coords. Tests that disconnect mid-search use a fraction of the uninterrupted
-search time on the same server. If the search finishes too quickly, they skip with a reason.
+the repeat, query_coords. Tests that schedule a disconnect by time use a fraction of the
+uninterrupted search time on the same server. If the search finishes too quickly, they skip.
 """
 
 import json
@@ -294,22 +294,31 @@ class TestSearchStop(TestingBase):
 
     def test_multi_graph_stop_states_the_pairs(self):
         """a list of graphs (-p 2 --threads-each 2): the pairs not started stay so"""
-        server = self.servers.enter_context(self.server(multi=True, p=2, e=2))
+        workers = 2
+        server = self.servers.enter_context(self.server(['-v'], multi=True, p=workers, e=2))
         body = self.body(self.multi_records, multi=True)
-        reference, full_s = self.timed(server, body)
-        close_s = self.close_after(full_s)
-        request_id, m, stop_s, before = self.disconnect(server, body, close_s, full_s)
+        reference, _ = self.timed(server, body)
+        before = len(server.log.read_text())
+        pair_start = re.compile(r'Request (\d+): Started querying graph ')
+        with self.send(server, body):
+            first, _ = self.wait_for(server, before, pair_start, 30)
+            request_id = int(first.group(1))
+        at_close = server.log.read_text()
+        if f'Request {request_id}: Searched graph ' in at_close:
+            self.skipTest('a graph finished before the disconnect')
+        m, _ = self.wait_for_stop(server, before, request_id, len(at_close), 120)
+        self.assertEqual(request_id, int(m.group(1)))
         self.assertEqual('client gone', m.group(2))
         started, records, pairs_started, pairs = (int(m.group(i)) for i in (3, 4, 5, 6))
         self.assertEqual(self.multi_records, records)
         self.assertEqual(len(self.names), pairs)
-        self.assertLess(pairs_started, pairs)
-        self.assertGreaterEqual(pairs_started, 1)
         self.assertLessEqual(started, records)
-        note(f'multi graph -p 2 --threads-each 2, {pairs} pairs: full {full_s:.2f} s; closed at '
-             f'{close_s:.2f} s, stopped {stop_s:.2f} s after the close ({started} of {records} '
-             f'records, {pairs_started} of {pairs} pairs started)')
-        self.stopped_quietly(server, before, request_id)
+        text = server.log.read_text()[before:]
+        entered = len(pair_start.findall(text))
+        self.assertLessEqual(pairs_started, entered)
+        self.assertLessEqual(entered, workers)
+        self.assertEqual(1, len(STOP.findall(text)))
+        self.assertNotRegex(text, done_line(request_id))
         r, _ = self.timed(server, body)
         self.assertEqual(by_pair(reference.text), by_pair(r.text))
 
@@ -485,7 +494,6 @@ class TestSearchStop(TestingBase):
 
         def hold():
             answer['r'] = server.client.post(server.search_url, json=holder, timeout=300)
-            answer['at'] = time.monotonic()
 
         holding = threading.Thread(target=hold)
         holding.start()
@@ -500,33 +508,24 @@ class TestSearchStop(TestingBase):
         self.wait_for(server, after_load,
                       re.compile(rf'Request {waiting_id}: Started querying graph '), 30)
         time.sleep(0.3)
-        too_fast = ('the holder answered before {}: the fixture runs too fast here to tell an '
-                    'abandoned wait from one that ended with the holder\'s release')
-        if not holding.is_alive():
-            sock.close()
-            self.skipTest(too_fast.format('the close'))
         sock.close()
-        at_close = len(server.log.read_text())
-        closed = time.monotonic()
+        at_close = server.log.read_text()
+        holder_done = f'Request {holder_id}: Loaded and searched graph '
         try:
-            m, seen = self.wait_for_stop(server, after_load, waiting_id, at_close, 60)
+            if holder_done in at_close:
+                self.skipTest('the holder finished before the waiter disconnected')
+            m, _ = self.wait_for_stop(server, after_load, waiting_id, len(at_close), 60)
         finally:
             holding.join(timeout=300)
-        stop_s = seen - closed
-        # the holder outlasted the stop line, so the memory was never freed for the waiting one
-        if seen >= answer['at']:
-            self.skipTest(too_fast.format('the stop line'))
         self.assertEqual(waiting_id, int(m.group(1)))
         self.assertEqual(('client gone', 0, self.multi_records, 0, 1),
                          (m.group(2), *(int(m.group(i)) for i in (3, 4, 5, 6))))
         r = answer['r']
         self.assertEqual(200, r.status_code, r.text[:2000])
-        # the wait was abandoned: no load of the waiting request's
-        text = server.log.read_text()[before:]
+        text = server.log.read_text()
         self.assertNotRegex(text, rf'Request {waiting_id}: Loading graph ')
-        self.assertRegex(text, rf'Request {holder_id}: Loaded and searched graph ')
-        note(f'in_ram wait: stopped {stop_s:.2f} s after the close, the holder answered '
-             f'{answer["at"] - seen:.2f} s later')
+        # The holder logs completion just before releasing its RAM reservation.
+        self.assertLess(m.start(), text.index(holder_done))
 
 
 if __name__ == '__main__':
