@@ -2,6 +2,7 @@
 #define __METAGRAPH_SERVER_UTILS_HPP__
 
 #include <initializer_list>
+#include <stdexcept>
 #include <string_view>
 
 #include <server_http.hpp>
@@ -29,6 +30,23 @@ class CurrentlyInitializingError : public std::runtime_error {
     CurrentlyInitializingError()
         : std::runtime_error("Server is currently initializing") {}
 };
+
+// End the HTTP request without sending a response.
+class ClientGone : public std::runtime_error {
+  public:
+    using std::runtime_error::runtime_error;
+};
+
+/**
+ * Workers may poll concurrently while the handler owns the connection. The next HTTP
+ * read starts after the response, and the content timeout leaves the descriptor open
+ * when it shuts down the socket.
+ */
+bool client_gone(const HttpServer::Request &request);
+
+// Poll for a close, reset, or server shutdown without consuming request bytes.
+// On Linux and macOS, TCP state also detects a close behind unread data.
+bool peer_closed(int fd);
 
 Json::Value parse_json_string(const std::string &msg);
 

@@ -1,9 +1,11 @@
 #ifndef __QUERY_GRAPH_HPP__
 #define __QUERY_GRAPH_HPP__
 
+#include <atomic>
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <utility>
@@ -173,6 +175,60 @@ class SeqSearchResult {
 };
 
 
+/**
+ * Workers check before each graph pair, batch, batch alignment, query graph, and record.
+ * Once a check observes cancellation, the worker skips that work. Records already running finish.
+ * The first cancellation reason is shared and must stay valid for the lifetime of this object.
+ * Progress counts pairs that started a record and the most records started by any pair.
+ */
+class SearchStop {
+  public:
+    explicit SearchStop(std::function<const char *()> predicate)
+          : predicate_(std::move(predicate)) {}
+    SearchStop(const SearchStop &) = delete;
+    SearchStop& operator=(const SearchStop &) = delete;
+
+    // Return whether to stop, polling the predicate at most once per call.
+    bool operator()() {
+        if (stopped())
+            return true;
+        const char *reason = predicate_ ? predicate_() : nullptr;
+        if (!reason)
+            return stopped();  // another thread may have stopped it meanwhile
+        const char *none = nullptr;
+        reason_.compare_exchange_strong(none, reason, std::memory_order_acq_rel);
+        return true;
+    }
+    // Read the recorded decision without polling.
+    bool stopped() const { return reason_.load(std::memory_order_acquire) != nullptr; }
+    const char* reason() const { return reason_.load(std::memory_order_acquire); }
+
+    void note_records_started(size_t records) {
+        size_t most = records_started_.load(std::memory_order_relaxed);
+        while (records > most && !records_started_.compare_exchange_weak(
+                    most, records, std::memory_order_relaxed)) {}
+    }
+    size_t records_started() const { return records_started_.load(std::memory_order_relaxed); }
+    void note_pair_started() { pairs_started_.fetch_add(1, std::memory_order_relaxed); }
+    size_t pairs_started() const { return pairs_started_.load(std::memory_order_relaxed); }
+
+  private:
+    std::function<const char *()> predicate_;
+    std::atomic<const char *> reason_ { nullptr };
+    std::atomic<size_t> records_started_ { 0 };
+    std::atomic<size_t> pairs_started_ { 0 };
+};
+
+// Raised after the query workers finish so the server can discard partial results.
+class SearchStopped : public std::runtime_error {
+  public:
+    SearchStopped() : std::runtime_error("the /search stopped: its client is gone") {}
+};
+
+// Count input records, including reverse complements when requested.
+size_t count_query_records(const std::string &fasta, bool forward_and_reverse);
+
+
 enum QueryMode {
     LABELS = 0,
     MATCHES,
@@ -193,6 +249,9 @@ enum QueryMode {
  * @param config        config object
  * @param anno_graph    annotated de Bruijn graph
  * @param aligner_config alignment config
+ * @param stop          optional cancellation state shared by the request workers
+ * @throws SearchStopped if cancellation was observed, even if a worker also failed.
+ *                       Progress is recorded before throwing.
  *
  * @return the number of base pairs (characters) in query file
  */
@@ -200,7 +259,8 @@ size_t query_fasta(const std::string &file_path,
                    const std::function<void(const SeqSearchResult &)> &callback,
                    const Config &config,
                    const graph::AnnotatedDBG &anno_graph,
-                   const graph::align::DBGAlignerConfig *aligner_config);
+                   const graph::align::DBGAlignerConfig *aligner_config,
+                   SearchStop *stop = nullptr);
 
 int query_graph(Config *config);
 

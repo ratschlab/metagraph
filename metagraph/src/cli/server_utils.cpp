@@ -1,5 +1,12 @@
 #include <algorithm>
+#include <cerrno>
 
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#if defined(__APPLE__)
+#include <netinet/tcp_fsm.h>
+#endif
+#include <sys/socket.h>
 #include <zlib.h>
 #include <json/json.h>
 #include <server_http.hpp>
@@ -64,6 +71,68 @@ bool is_compression_requested(const std::shared_ptr<HttpServer::Request> &reques
             && encoding_header->second.find("deflate") != std::string::npos;
 }
 
+namespace {
+
+// The pinned HTTP library exposes no socket accessor. Explicit instantiation can name
+// the private member ([temp.spec.general]/6).
+auto request_connection(const HttpServer::Request &request);
+template <auto Member>
+struct ConnectionOf {
+    friend auto request_connection(const HttpServer::Request &request) {
+        return (request.*Member).lock();
+    }
+};
+template struct ConnectionOf<&HttpServer::Request::connection>;
+
+} // namespace
+
+bool client_gone(const HttpServer::Request &request) {
+    auto connection = request_connection(request);
+    if (!connection)
+        return true;
+    return peer_closed(connection->socket->lowest_layer().native_handle());
+}
+
+// Queued bytes can hide a FIN or the server's own shutdown from MSG_PEEK.
+// A half-closed client can still read. Cache-off searches suppress the response
+// only if a stop check observes the FIN before all work has started.
+// SYN_RECV can be live with TCP Fast Open.
+static bool tcp_peer_finished(int fd) {
+#if defined(__linux__)
+    struct tcp_info info;
+    socklen_t length = sizeof(info);
+    if (::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &length) != 0)
+        return false;
+    return info.tcpi_state != TCP_ESTABLISHED && info.tcpi_state != TCP_SYN_RECV;
+#elif defined(__APPLE__)
+    struct tcp_connection_info info;
+    socklen_t length = sizeof(info);
+    if (::getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &length) != 0)
+        return false;
+    return info.tcpi_state != TCPS_ESTABLISHED && info.tcpi_state != TCPS_SYN_RECEIVED;
+#else
+    (void)fd;
+    return false;
+#endif
+}
+
+bool peer_closed(int fd) {
+    if (fd < 0)
+        return true;
+    char byte;
+    ssize_t n;
+    do {
+        n = ::recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n == 0)
+        return true;     // closed: an orderly close or a half-close
+    if (n > 0) {
+        return tcp_peer_finished(fd);
+    }
+    return errno == ECONNRESET || errno == ENOTCONN || errno == EPIPE || errno == ETIMEDOUT
+        || errno == EBADF || errno == ENOTSOCK;
+}
+
 Json::Value parse_json_string(const std::string &msg) {
     Json::Value json;
 
@@ -116,6 +185,11 @@ void process_request(std::shared_ptr<HttpServer::Response> &response,
             header.insert(std::make_pair("Content-Encoding", "deflate"));
             header.insert(std::make_pair("Content-Length", std::to_string(ret.size())));
         }
+    } catch (const ClientGone &e) {
+        // Discard any pipelined request behind the cancelled search.
+        logger->info("[Server] Request {}: {}; no response written", request_id, e.what());
+        response->close_connection_after_response = true;
+        return;
     } catch (const CurrentlyInitializingError& e) {
         logger->info("[Server] Got a request during initialization. Asked to come back later");
         status = SimpleWeb::StatusCode::server_error_service_unavailable;
