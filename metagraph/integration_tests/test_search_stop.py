@@ -28,17 +28,16 @@ import sys
 import threading
 import time
 import unittest
+from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 
-import requests
-
 from base import PROTEIN_MODE, TestingBase, METAGRAPH, graph_file_extension
+from query_server import running_server
 
 ROW_DIFF_BRWT_COORD = '.row_diff_brwt_coord.annodbg'
 STOP = re.compile(r'Request (\d+): (client gone), /search stopped: (\d+) of (\d+) '
                   r'records started, (\d+) of (\d+) pairs started; no response written\n')
 STARTED = re.compile(r'\[Server\] /search request (\d+) from ')
-LISTENING = re.compile(r'\[Server\] Listening on port (\d+)')
 # the client closes at this fraction of the undisturbed request's time, measured on the same
 # server right before; a request faster than MIN_FULL_S skips the test (a stop could not be told
 # from the request's end)
@@ -67,60 +66,12 @@ def by_pair(text):
     return answer
 
 
-class Server:
-    """A server_query process on a port of its own choice (--port 0), ready once GET /stats
-    answers 200; |threads| is its -p (the graph pool the pairs of a request run on, and its HTTP
-    threads)."""
-
-    def __init__(self, args, log_path, threads, timeout=300):
-        os.environ['NO_PROXY'] = '127.0.0.1'
-        self.log_path = log_path
-        self.log = open(log_path, 'ab')
-        start = os.path.getsize(log_path)
-        self.process = subprocess.Popen(
-            shlex.split(METAGRAPH) + ['server_query'] + list(args)
-            + ['--port', '0', '--address', '127.0.0.1', '-p', str(threads)],
-            stdout=self.log, stderr=subprocess.STDOUT)
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self.process.poll() is not None:
-                break
-            m = LISTENING.search(self.text(), start)
-            if m:
-                self.port = int(m.group(1))
-                try:
-                    if requests.get(self.url('stats'), timeout=10).status_code == 200:
-                        return
-                except requests.exceptions.RequestException:
-                    pass
-            time.sleep(0.1)
-        self.stop()
-        raise AssertionError(f"Couldn't start the server: {args} (log: {log_path})")
-
-    def url(self, route):
-        return f'http://127.0.0.1:{self.port}/{route}'
-
-    def post(self, route, payload):
-        return requests.post(self.url(route), data=json.dumps(payload), timeout=300)
-
-    def text(self):
-        with open(self.log_path) as f:
-            return f.read()
-
-    def stop(self):
-        if self.process.poll() is None:
-            self.process.kill()
-            self.process.wait()
-        self.log.close()
-
-
 @unittest.skipIf(PROTEIN_MODE, "the fixture is DNA")
 class TestSearchStop(TestingBase):
     k = 31
     single_records = 100
     multi_records = 30
     names = [f't{i:02d}' for i in range(6)]
-    started = 0
     # the single-graph request's answer text without a disconnect, computed once (the text does
     # not depend on the load; the times are measured by each test on its own server)
     reference = None
@@ -149,30 +100,22 @@ class TestSearchStop(TestingBase):
         with open(cls.csv, 'w') as f:
             for name in cls.names:
                 f.write(f'{name},{cls.graph},{cls.anno}\n')
-        cls.servers = []
 
     @classmethod
     def tearDownClass(cls):
-        for server in cls.servers:
-            server.stop()
         cls.tempdir.cleanup()
 
-    def tearDown(self):
-        for server in self.servers:
-            server.stop()
-        self.servers.clear()
+    def setUp(self):
+        self.servers = ExitStack()
+        self.addCleanup(self.servers.close)
 
     def server(self, extra=(), multi=False, p=1, e=2):
-        TestSearchStop.started += 1
-        log = os.path.join(self.tempdir.name, f'server_{TestSearchStop.started}.log')
         args = [self.csv] if multi else ['-i', self.graph, '-a', self.anno]
         # --cache-size 0 unless the test sets the cache (the default is 1 GB, with which a
         # repeated request would be a cache hit and a client gone stops nothing)
         if '--cache-size' not in extra:
             extra = ['--cache-size', '0'] + list(extra)
-        server = Server(args + ['--threads-each', str(e)] + list(extra), log, threads=p)
-        self.servers.append(server)
-        return server
+        return running_server(*args, '--threads-each', e, '-p', p, *extra, timeout=300)
 
     # -------------------------------------------------------------------- requests
 
@@ -187,7 +130,7 @@ class TestSearchStop(TestingBase):
     def timed(self, server, body):
         """the answer of |body| and its wall time"""
         t = time.monotonic()
-        r = server.post('search', body)
+        r = server.client.post(server.search_url, json=body, timeout=300)
         elapsed = time.monotonic() - t
         self.assertEqual(200, r.status_code, r.text[:2000])
         return r, elapsed
@@ -205,22 +148,22 @@ class TestSearchStop(TestingBase):
         return sock
 
     def request_ids(self, server, before):
-        return [int(m.group(1)) for m in STARTED.finditer(server.text()) if m.start() >= before]
+        return [int(m.group(1)) for m in STARTED.finditer(server.log.read_text()) if m.start() >= before]
 
     def wait_for(self, server, before, pattern, timeout):
         """the first match of |pattern| after |before| bytes of the log, and when it was seen"""
         deadline = time.monotonic() + timeout
         while True:
-            m = next((m for m in pattern.finditer(server.text()) if m.start() >= before), None)
+            m = next((m for m in pattern.finditer(server.log.read_text()) if m.start() >= before), None)
             if m:
                 return m, time.monotonic()
             if time.monotonic() > deadline:
-                self.fail(f'no {pattern.pattern!r} within {timeout} s: {server.text()[before:][-3000:]}')
+                self.fail(f'no {pattern.pattern!r} within {timeout} s: {server.log.read_text()[before:][-3000:]}')
             time.sleep(0.02)
 
     def stopped_quietly(self, server, before, request_id):
         """no line of |request_id| after |before| but its start and its stop: no answer"""
-        text = server.text()[before:]
+        text = server.log.read_text()[before:]
         for line in text.splitlines():
             if re.search(rf'Request {request_id}\b', line) or re.search(rf'request {request_id} ', line):
                 self.assertTrue(STOP.search(line + '\n') or STARTED.search(line), line)
@@ -253,7 +196,7 @@ class TestSearchStop(TestingBase):
         done = done_line(request_id)
         deadline = time.monotonic() + timeout
         while True:
-            text = server.text()
+            text = server.log.read_text()
             m = next((m for m in STOP.finditer(text) if m.start() >= before), None)
             if m:
                 return m, time.monotonic()
@@ -272,14 +215,14 @@ class TestSearchStop(TestingBase):
         """|body| sent and its client gone after |after_s| (|then| called right after the
         close; |full_s| the undisturbed request's time): (request id, the stop line's match, the
         seconds from the close to the line, the log's length before)"""
-        before = len(server.text())
+        before = len(server.log.read_text())
         sock = self.send(server, body)
         m, _ = self.wait_for(server, before, STARTED, 30)
         request_id = int(m.group(1))
         time.sleep(after_s)
         self.skip_if_answered(sock, after_s, full_s)
         sock.close()
-        at_close = len(server.text())
+        at_close = len(server.log.read_text())
         closed = time.monotonic()
         follower = threading.Thread(target=then, args=(closed,)) if then else None
         if follower:
@@ -296,10 +239,9 @@ class TestSearchStop(TestingBase):
         """the single-graph request's answer text without a disconnect (-p 1 --threads-each 2,
         no cache), computed once: the text does not depend on the load"""
         if TestSearchStop.reference is None:
-            server = self.server(p=1, e=2)
-            r, _ = self.timed(server, self.body(self.single_records))
-            TestSearchStop.reference = r.text
-            self.stop_server(server)
+            with self.server(p=1, e=2) as server:
+                r, _ = self.timed(server, self.body(self.single_records))
+                TestSearchStop.reference = r.text
         return TestSearchStop.reference
 
     # -------------------------------------------------------------------- tests
@@ -307,7 +249,7 @@ class TestSearchStop(TestingBase):
     def test_single_graph_stop_frees_the_handler(self):
         """-p 1: one handler. The stopped request leaves it free: a second /search is answered
         long before the first would have ended"""
-        server = self.server(p=1, e=2)
+        server = self.servers.enter_context(self.server(p=1, e=2))
         body = self.body(self.single_records)
         # the undisturbed request, on this server right before
         reference, full_s = self.timed(server, body)
@@ -318,7 +260,7 @@ class TestSearchStop(TestingBase):
         second = {}
 
         def next_request(closed):
-            second['r'] = server.post('search', small)
+            second['r'] = server.client.post(server.search_url, json=small, timeout=300)
             second['s'] = time.monotonic() - closed
 
         close_s = self.close_after(full_s)
@@ -346,7 +288,7 @@ class TestSearchStop(TestingBase):
 
     def test_multi_graph_stop_states_the_pairs(self):
         """a list of graphs (-p 2 --threads-each 2): the pairs not started stay so"""
-        server = self.server(multi=True, p=2, e=2)
+        server = self.servers.enter_context(self.server(multi=True, p=2, e=2))
         body = self.body(self.multi_records, multi=True)
         reference, full_s = self.timed(server, body)
         close_s = self.close_after(full_s)
@@ -372,7 +314,7 @@ class TestSearchStop(TestingBase):
         instead of reading the next request on it (close_connection_after_response), so the
         pipelined request never starts. A half-closed client reads nothing and the end of the
         connection"""
-        server = self.server(p=1, e=2)
+        server = self.servers.enter_context(self.server(p=1, e=2))
         body = self.body(self.single_records)
         # the undisturbed request, on this server right before
         _, full_s = self.timed(server, body)
@@ -381,7 +323,7 @@ class TestSearchStop(TestingBase):
         sentinel = self.body(1, name='s')
         for how in ('close', 'half-close'):
             with self.subTest(how=how):
-                before = len(server.text())
+                before = len(server.log.read_text())
                 sock = self.send(server, body, pipelined)
                 m, _ = self.wait_for(server, before, STARTED, 30)
                 request_id = int(m.group(1))
@@ -390,10 +332,10 @@ class TestSearchStop(TestingBase):
                 received = b''
                 if how == 'close':
                     sock.close()
-                    at_close = len(server.text())
+                    at_close = len(server.log.read_text())
                 else:
                     sock.shutdown(socket.SHUT_WR)
-                    at_close = len(server.text())
+                    at_close = len(server.log.read_text())
                     half_closed = time.monotonic()
                     sock.settimeout(60)
                     try:
@@ -415,7 +357,7 @@ class TestSearchStop(TestingBase):
                 # already waiting there as soon as the stop line was written
                 r, _ = self.timed(server, sentinel)
                 time.sleep(0.5)
-                text = server.text()[before:]
+                text = server.log.read_text()[before:]
                 ids = self.request_ids(server, before)
                 self.assertEqual(2, len(ids), f'the pipelined request started: {text[-3000:]}')
                 self.assertEqual(request_id, ids[0])
@@ -435,7 +377,7 @@ class TestSearchStop(TestingBase):
     def attached(self, server, request_id):
         """where |request_id|'s parsed body is logged (-v): its handler acquires the cache entry
         right after, with no wait between"""
-        m = re.search(rf'\[Server\] Request {request_id}: \{{', server.text())
+        m = re.search(rf'\[Server\] Request {request_id}: \{{', server.log.read_text())
         self.assertTrue(m, f'no parsed body of request {request_id} (is the server on -v?)')
         return m.start()
 
@@ -444,19 +386,19 @@ class TestSearchStop(TestingBase):
         that waits for its entry gets the answer byte for byte"""
         reference = self.reference_text()
         body = self.body(self.single_records)
-        server = self.server(['--cache-size', '1', '-v'], p=2, e=2)
+        server = self.servers.enter_context(self.server(['--cache-size', '1', '-v'], p=2, e=2))
         # the undisturbed request's time, on this server right before: the same records under
         # other names (a cache key of their own, so that |body| is no hit)
         _, full_s = self.timed(server, self.body(self.single_records, name='m'))
         attach_s = self.close_after(full_s)
-        before = len(server.text())
+        before = len(server.log.read_text())
         sock = self.send(server, body)
         self.wait_for(server, before, STARTED, 30)
         producer = self.request_ids(server, before)[0]
         answer = {}
 
         def duplicate():
-            answer['r'] = server.post('search', body)
+            answer['r'] = server.client.post(server.search_url, json=body, timeout=300)
 
         waiter = threading.Thread(target=duplicate)
         waiter.start()
@@ -467,15 +409,15 @@ class TestSearchStop(TestingBase):
         # the duplicate's handler parses its body and attaches to the entry within this
         time.sleep(attach_s)
         sock.close()
-        at_close = len(server.text())
+        at_close = len(server.log.read_text())
         waiter.join(timeout=300)
         r = answer['r']
         self.assertEqual(200, r.status_code, r.text[:2000])
         self.assertEqual(reference, r.text)
-        text = server.text()[before:]
+        text = server.log.read_text()[before:]
         self.assertIsNone(STOP.search(text), text[-3000:])
         # stored after the close: the producer ran on past its client's leaving
-        store = re.search(rf'Request {producer}: cache STORE', server.text())
+        store = re.search(rf'Request {producer}: cache STORE', server.log.read_text())
         self.assertTrue(store, text[-3000:])
         if store.start() < at_close:
             self.skipTest(f'the producer stored its answer before its client closed '
@@ -494,27 +436,27 @@ class TestSearchStop(TestingBase):
         byte the undisturbed one's"""
         reference = self.reference_text()
         body = self.body(self.single_records)
-        server = self.server(['--cache-size', '1'], p=2, e=2)
+        server = self.servers.enter_context(self.server(['--cache-size', '1'], p=2, e=2))
         # the undisturbed request's time, on this server right before (under other names: a
         # cache key of their own)
         _, full_s = self.timed(server, self.body(self.single_records, name='m'))
         close_s = self.close_after(full_s)
-        before = len(server.text())
+        before = len(server.log.read_text())
         sock = self.send(server, body)
         self.wait_for(server, before, STARTED, 30)
         first = self.request_ids(server, before)[0]
         time.sleep(close_s)
         sock.close()
-        at_close = len(server.text())
+        at_close = len(server.log.read_text())
         closed = time.monotonic()
         time.sleep(0.05)
-        r = server.post('search', body)
+        r = server.client.post(server.search_url, json=body, timeout=300)
         retry_s = time.monotonic() - closed
         self.assertEqual(200, r.status_code, r.text[:2000])
         self.assertEqual(reference, r.text)
-        text = server.text()[before:]
+        text = server.log.read_text()[before:]
         self.assertIsNone(STOP.search(text), text[-3000:])
-        store = re.search(rf'Request {first}: cache STORE', server.text())
+        store = re.search(rf'Request {first}: cache STORE', server.log.read_text())
         self.assertTrue(store, text[-3000:])
         if store.start() < at_close:
             self.skipTest(f'the first request stored its answer before its client closed (at '
@@ -531,12 +473,12 @@ class TestSearchStop(TestingBase):
     def test_half_close_is_a_client_gone(self):
         """A client that half-closes (shutdown SHUT_WR) after its request reads as gone: nothing
         is written to it and the connection is closed; the stop line says client gone"""
-        server = self.server(p=1, e=2)
+        server = self.servers.enter_context(self.server(p=1, e=2))
         body = self.body(self.single_records)
         # the undisturbed request, on this server right before
         _, full_s = self.timed(server, body)
         self.close_after(full_s)
-        before = len(server.text())
+        before = len(server.log.read_text())
         sock = self.send(server, body)
         sock.shutdown(socket.SHUT_WR)
         sent = time.monotonic()
@@ -570,15 +512,15 @@ class TestSearchStop(TestingBase):
         the memory another request's load holds abandons the wait once its client is gone (it
         loads nothing), while the other request runs on to its answer"""
         size = os.path.getsize(self.graph) + os.path.getsize(self.anno)
-        server = self.server(['--mmap', '--mem-cap-gb', f'{1.5 * size / 1e9:.9f}', '-v'],
-                             multi=True, p=2, e=2)
+        server = self.servers.enter_context(self.server(['--mmap', '--mem-cap-gb', f'{1.5 * size / 1e9:.9f}', '-v'],
+                             multi=True, p=2, e=2))
         holder = dict(self.body(self.single_records), graphs=['t00'], in_ram=True)
         waiting = dict(self.body(self.multi_records), graphs=['t01'], in_ram=True)
-        before = len(server.text())
+        before = len(server.log.read_text())
         answer = {}
 
         def hold():
-            answer['r'] = server.post('search', holder)
+            answer['r'] = server.client.post(server.search_url, json=holder, timeout=300)
             answer['at'] = time.monotonic()
 
         holding = threading.Thread(target=hold)
@@ -586,7 +528,7 @@ class TestSearchStop(TestingBase):
         loading = re.compile(r'Request (\d+): Loading graph ')
         m, _ = self.wait_for(server, before, loading, 60)
         holder_id = int(m.group(1))
-        after_load = len(server.text())
+        after_load = len(server.log.read_text())
         sock = self.send(server, waiting)
         m, _ = self.wait_for(server, after_load, STARTED, 30)
         waiting_id = int(m.group(1))
@@ -600,7 +542,7 @@ class TestSearchStop(TestingBase):
             sock.close()
             self.skipTest(too_fast.format('the close'))
         sock.close()
-        at_close = len(server.text())
+        at_close = len(server.log.read_text())
         closed = time.monotonic()
         try:
             m, seen = self.wait_for_stop(server, after_load, waiting_id, at_close, 60)
@@ -616,16 +558,12 @@ class TestSearchStop(TestingBase):
         r = answer['r']
         self.assertEqual(200, r.status_code, r.text[:2000])
         # the wait was abandoned: no load of the waiting request's
-        text = server.text()[before:]
+        text = server.log.read_text()[before:]
         self.assertNotRegex(text, rf'Request {waiting_id}: Loading graph ')
         self.assertRegex(text, rf'Request {holder_id}: Loaded and searched graph ')
         note(f'in_ram wait: stopped {stop_s:.2f} s after the close, the holder answered '
              f'{answer["at"] - seen:.2f} s later')
         self.assertLess(stop_s, 1.0)
-
-    def stop_server(self, server):
-        server.stop()
-        self.servers.remove(server)
 
 
 if __name__ == '__main__':
