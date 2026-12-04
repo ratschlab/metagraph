@@ -176,16 +176,9 @@ class SeqSearchResult {
 
 
 /**
- * The stop of a /search: its client gone (the server's predicate, which answers the reason the
- * work stops, or null while it goes on; with the result cache, never). Asked before each record's
- * work starts (query_fasta's tasks), before each batch is read, each of its alignments, its query
- * graph and each of its records (batched_query_fasta) and before each pair's search (the
- * server's fan-out). Once the predicate answered a reason it answers true without asking again:
- * no further record, batch or pair starts. A record already running finishes; a batch or pair
- * running skips the records it has not started, and a batch still aligning skips its
- * alignments left and its query graph. Thread-safe. It keeps the first reason, and how far the
- * request got, for the log: the most records any one pair started, and the pairs whose search
- * began (one of their records started).
+ * Workers share the first cancellation reason and finish records already running.
+ * A reason returned by the predicate must stay valid for the lifetime of this object.
+ * Progress counts pairs that started a record and the most records started by any pair.
  */
 class SearchStop {
   public:
@@ -194,32 +187,27 @@ class SearchStop {
     SearchStop(const SearchStop &) = delete;
     SearchStop& operator=(const SearchStop &) = delete;
 
-    // whether the work stops now: asks the predicate until it answered a reason once
+    // Poll until a worker records a reason.
     bool operator()() {
         if (stopped())
             return true;
         const char *reason = predicate_ ? predicate_() : nullptr;
         if (!reason)
             return stopped();  // another thread may have stopped it meanwhile
-        // the first reason answered (two threads may ask at once)
         const char *none = nullptr;
         reason_.compare_exchange_strong(none, reason, std::memory_order_acq_rel);
         return true;
     }
-    // whether it answered true (no call of the predicate)
+    // Read the recorded decision without polling.
     bool stopped() const { return reason_.load(std::memory_order_acquire) != nullptr; }
-    // the reason the predicate answered first (null while not stopped)
     const char* reason() const { return reason_.load(std::memory_order_acquire); }
 
-    // a pair's search started |records| of its records (the most of any pair is kept)
     void note_records_started(size_t records) {
         size_t most = records_started_.load(std::memory_order_relaxed);
         while (records > most && !records_started_.compare_exchange_weak(
                     most, records, std::memory_order_relaxed)) {}
     }
     size_t records_started() const { return records_started_.load(std::memory_order_relaxed); }
-    // a pair's search began: one of its records started (query_fasta notes it, once its
-    // records are done)
     void note_pair_started() { pairs_started_.fetch_add(1, std::memory_order_relaxed); }
     size_t pairs_started() const { return pairs_started_.load(std::memory_order_relaxed); }
 
@@ -230,15 +218,13 @@ class SearchStop {
     std::atomic<size_t> pairs_started_ { 0 };
 };
 
-// A /search stopped by its SearchStop: thrown once the records already running have finished,
-// whatever else they raised; the server writes nothing (its client is gone)
+// Raised after the query workers finish so the server can discard partial results.
 class SearchStopped : public std::runtime_error {
   public:
     SearchStopped() : std::runtime_error("the /search stopped: its client is gone") {}
 };
 
-// The records of the FASTA text |fasta| as query_fasta reads them (with |forward_and_reverse|
-// each record and its reverse complement): a stopped /search's log line states them
+// Count input records, including reverse complements when requested.
 size_t count_query_records(const std::string &fasta, bool forward_and_reverse);
 
 
@@ -262,13 +248,8 @@ enum QueryMode {
  * @param config        config object
  * @param anno_graph    annotated de Bruijn graph
  * @param aligner_config alignment config
- * @param stop          a /search's stop (null: none, the CLI's): asked before each record's
- *                      work starts (and, on the batched path, before each batch, each
- *                      alignment and each query graph); once it answered true no further record
- *                      starts, the records running finish, the records this call started are
- *                      noted in it (on the batched path, those whose query on their batch's
- *                      query graph began) and, if any did, the pair's search as begun, and
- *                      SearchStopped is thrown, whatever else the records raised
+ * @param stop          optional cancellation state shared by the request workers
+ * @throws SearchStopped if cancellation was observed
  *
  * @return the number of base pairs (characters) in query file
  */

@@ -73,10 +73,8 @@ bool is_compression_requested(const std::shared_ptr<HttpServer::Request> &reques
 
 namespace {
 
-// Request::connection is private and the pinned Simple-Web-Server has no accessor for it. An
-// explicit instantiation may name a private member ([temp.spec.general]/6): the one
-// conforming way to reach the connection's socket without patching the submodule. A
-// submodule bump that renames or retypes the member fails to compile here, loudly.
+// The pinned HTTP library exposes no socket accessor. Explicit instantiation can name
+// the private member ([temp.spec.general]/6).
 auto request_connection(const HttpServer::Request &request);
 template <auto Member>
 struct ConnectionOf {
@@ -95,17 +93,9 @@ bool client_gone(const HttpServer::Request &request) {
     return peer_closed(connection->socket->lowest_layer().native_handle());
 }
 
-// Whether the TCP connection |fd| is past its established state, with data still waiting
-// before the end: a peek returns that data, never the end behind it. The kernel's connection
-// state says it. A handler's connection leaves ESTABLISHED only by a FIN or a reset of the
-// peer (CLOSE_WAIT, CLOSED) or by the server's own shutdown — the HTTP server's content
-// timeout shuts the connection (FIN_WAIT1/2, CLOSING, TIME_WAIT, LAST_ACK) — and in every one
-// of these no response can be delivered. Reading only the peer's states is not enough: on
-// Linux, whose shutdown keeps the waiting bytes (macOS discards them, so the peek reads the
-// end), a request that outlived the content timeout with bytes waiting would compute on to its
-// end. SYN_RECV stays connected: an accepted connection is there only under TCP Fast Open,
-// which this server's listener does not enable, and a live client must never read as gone. Not
-// a TCP socket, or a platform without the query: false (connected)
+// Queued bytes can hide a FIN or the server's own shutdown from MSG_PEEK.
+// A half-closed client can still read. Cache-off searches treat its FIN as cancellation.
+// SYN_RECV can be live with TCP Fast Open.
 static bool tcp_peer_finished(int fd) {
 #if defined(__linux__)
     struct tcp_info info;
@@ -136,15 +126,8 @@ bool peer_closed(int fd) {
     if (n == 0)
         return true;     // closed: an orderly close or a half-close
     if (n > 0) {
-        // Data waiting — a pipelined request, or bytes past the request such as a trailing
-        // CRLF (RFC 9112 §2.2) — hides a close behind it from the peek: the connection's
-        // state tells (otherwise a client that closed after a trailing CRLF would be
-        // searched for to the end and answered into a dead socket)
         return tcp_peer_finished(fd);
     }
-    // EBADF and ENOTSOCK: the descriptor holds no connection (closed, or not a socket), so no
-    // client can be answered through it. The server's descriptor is always its connection's
-    // socket while the handler holds the request, so a request never meets these
     return errno == ECONNRESET || errno == ENOTCONN || errno == EPIPE || errno == ETIMEDOUT
         || errno == EBADF || errno == ENOTSOCK;
 }
@@ -202,8 +185,7 @@ void process_request(std::shared_ptr<HttpServer::Response> &response,
             header.insert(std::make_pair("Content-Length", std::to_string(ret.size())));
         }
     } catch (const ClientGone &e) {
-        // nobody to answer: nothing is written, and the connection is closed rather than
-        // kept for a next request
+        // Discard any pipelined request behind the cancelled search.
         logger->info("[Server] Request {}: {}; no response written", request_id, e.what());
         response->close_connection_after_response = true;
         return;

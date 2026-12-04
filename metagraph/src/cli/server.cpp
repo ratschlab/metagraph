@@ -36,8 +36,6 @@ using namespace mtg::graph;
 using HttpServer = SimpleWeb::Server<SimpleWeb::HTTP>;
 
 
-// With |stop| (the request's: its client gone) no record starts once it answered true, and
-// SearchStopped is thrown once the records running have finished
 Json::Value process_search_request(const SearchRequest &request,
                                    const graph::AnnotatedDBG &anno_graph,
                                    SearchStop *stop = nullptr) {
@@ -416,12 +414,7 @@ int run_server(Config *config) {
                 // Cache miss: run the search, publish the result. If the
                 // compute throws, propagate the exception to any duplicate
                 // waiters via set_exception() before re-throwing.
-                // The request's stop: once its client is gone, no further record, batch or
-                // pair starts (a record running finishes; a batch or pair running skips the
-                // records it has not started) and nothing is written. With the result cache (a
-                // handle) a client gone stops nothing: the request computes to its end and
-                // stores its answer (if it fits), so that the client's retry is a hit while the
-                // cache retains it
+                // Finish cache producers for other waiters and later retries.
                 SearchStop stop([&, r = request.get()]() -> const char * {
                     if (handle_holder)
                         return nullptr;
@@ -460,9 +453,6 @@ int run_server(Config *config) {
                         for (const auto &name : graphs_to_query) {
                             for (const auto &[graph_fname, anno_fname] : indexes[name]) {
                                 futures.push_back(graphs_pool.enqueue([&,config,name=name,graph_fname=graph_fname,anno_fname=anno_fname]() {
-                                    // a pair of a stopped request does not start (nothing
-                                    // waited for, loaded or searched); asked under a try as
-                                    // the rest of the task (a throw fails the request alone)
                                     try {
                                         if (stop())
                                             return std::exception_ptr();
@@ -497,11 +487,7 @@ int run_server(Config *config) {
                                         }
                                         Timer timer;
                                         if (in_ram) {
-                                            // the wait for the memory is abandoned once the
-                                            // request stops: the stop is asked every 100 ms
-                                            // while it waits (without the lock), and once more
-                                            // after a wait, with the memory taken (given back
-                                            // by the throw)
+                                            // A disconnect does not signal space_cv. Poll outside the memory lock.
                                             bool waited = false;
                                             {
                                                 std::unique_lock<std::mutex> lock(space_mutex);
@@ -529,7 +515,6 @@ int run_server(Config *config) {
                                             config_copy.infbase_annotators = { anno_fname };
                                             index_loaded = initialize_annotated_dbg(config_copy);
                                             index = index_loaded.get();
-                                            // asked again after the load: a search not begun
                                             if (stop())
                                                 throw SearchStopped();
                                         } else {
@@ -585,9 +570,7 @@ int run_server(Config *config) {
                                 }));
                             }
                         }
-                        // every pair's task ended (as PendingQueries waits for them): a stopped
-                        // request is stopped whatever its pairs raised; otherwise the first
-                        // failing pair in pair order
+                        // Join every pair before reporting cancellation or the first error in pair order.
                         std::exception_ptr failed;
                         for (auto &future : futures) {
                             if (auto ex = future.get(); ex && !failed)
@@ -599,12 +582,7 @@ int run_server(Config *config) {
                             std::rethrow_exception(failed);
                     }
                   } catch (const SearchStopped &) {
-                    // stopped: nothing is written (ClientGone; process_request logs this text
-                    // as "Request <id>: <text>; no response written"). Why (the reason the
-                    // stop answered first) and how far it got: the most records any pair
-                    // started of the request's records (counted here, on this path only: the
-                    // search read no further), and the pairs whose search began (one of their
-                    // records started; query_fasta notes them)
+                    // Count the input here so completed requests need no extra FASTA pass.
                     size_t num_pairs = 0;
                     for (const auto &name : graphs_to_query)
                         num_pairs += indexes.at(name).size();
