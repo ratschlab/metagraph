@@ -8,6 +8,8 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#include <limits>
+
 #include "gtest/gtest.h"
 
 
@@ -15,7 +17,7 @@ namespace mtg::cli {
 // server_utils.hpp (the declaration, without the HTTP library)
 bool peer_closed(int fd);
 std::string compress_string(const std::string &str, int compressionlevel,
-                            size_t max_input_per_call);
+                            size_t max_piece);
 } // namespace mtg::cli
 
 namespace {
@@ -191,7 +193,9 @@ TEST(CompressString, FeedsTheWholeInput) {
     for (int i = 0; body.size() < 100'000; ++i) {
         body += "{\"seq_description\":\"q" + std::to_string(i) + "\"},";
     }
-    for (size_t piece : { size_t(1), size_t(7), size_t(4096), body.size(), body.size() + 1 }) {
+    // 0 and SIZE_MAX mean zlib's own limit
+    for (size_t piece : { size_t(0), size_t(1), size_t(7), size_t(4096), body.size(),
+                          body.size() + 1, std::numeric_limits<size_t>::max() }) {
         EXPECT_EQ(body, inflate_string(compress_string(body, Z_BEST_COMPRESSION, piece)))
                 << "piece " << piece;
     }
