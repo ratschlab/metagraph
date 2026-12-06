@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cerrno>
+#include <limits>
 
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -24,18 +25,22 @@ using mtg::common::logger;
 /**
  * Compress a STL string using zlib with given compression level and return
  * the binary data.
+ * zlib counts input in uInt (32 bits), so the input goes in pieces of at most
+ * |max_input_per_call| bytes. A single piece would drop everything past 4 GiB
+ * and still finish a valid stream.
  * Source: https://panthema.net/2007/0328-ZLibString.html
  */
 std::string compress_string(const std::string &str,
-                            int compressionlevel = Z_BEST_COMPRESSION) {
+                            int compressionlevel = Z_BEST_COMPRESSION,
+                            size_t max_input_per_call = std::numeric_limits<uInt>::max()) {
     z_stream zs; // z_stream is zlib's control structure
     memset(&zs, 0, sizeof(zs));
 
     if (deflateInit(&zs, compressionlevel) != Z_OK)
         throw std::runtime_error("deflateInit failed while compressing.");
 
-    zs.next_in = (Bytef *)(str.data());
-    zs.avail_in = str.size(); // set the z_stream's input
+    const char *next_in = str.data();
+    size_t remaining = str.size();
 
     int ret;
     char outbuffer[32768];
@@ -43,15 +48,19 @@ std::string compress_string(const std::string &str,
 
     // retrieve the compressed bytes blockwise
     do {
+        if (zs.avail_in == 0 && remaining) {
+            zs.avail_in = std::min(remaining, max_input_per_call);
+            zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(next_in));
+            next_in += zs.avail_in;
+            remaining -= zs.avail_in;
+        }
         zs.next_out = reinterpret_cast<Bytef *>(outbuffer);
         zs.avail_out = sizeof(outbuffer);
 
-        ret = deflate(&zs, Z_FINISH);
+        ret = deflate(&zs, remaining ? Z_NO_FLUSH : Z_FINISH);
 
-        if (outstring.size() < zs.total_out) {
-            // append the block to the output string
-            outstring.append(outbuffer, zs.total_out - outstring.size());
-        }
+        // append the block to the output string
+        outstring.append(outbuffer, sizeof(outbuffer) - zs.avail_out);
     } while (ret == Z_OK);
 
     deflateEnd(&zs);

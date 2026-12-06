@@ -6,6 +6,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include "gtest/gtest.h"
 
@@ -13,10 +14,13 @@
 namespace mtg::cli {
 // server_utils.hpp (the declaration, without the HTTP library)
 bool peer_closed(int fd);
+std::string compress_string(const std::string &str, int compressionlevel,
+                            size_t max_input_per_call);
 } // namespace mtg::cli
 
 namespace {
 
+using mtg::cli::compress_string;
 using mtg::cli::peer_closed;
 
 // a connected TCP pair on the loopback: (client, server side)
@@ -159,6 +163,39 @@ TEST(PeerClosed, SeesTheServersOwnShutdown) {
     ::close(pipe_fds[1]);
     // the descriptor just closed: nothing in this test opens another one before the call
     EXPECT_TRUE(peer_closed(pipe_fds[0])) << "a closed descriptor";
+}
+
+std::string inflate_string(const std::string &compressed) {
+    z_stream zs {};
+    EXPECT_EQ(Z_OK, inflateInit(&zs));
+    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(compressed.data()));
+    zs.avail_in = compressed.size();
+    std::string out;
+    char buffer[4096];
+    int ret;
+    do {
+        zs.next_out = reinterpret_cast<Bytef*>(buffer);
+        zs.avail_out = sizeof(buffer);
+        ret = inflate(&zs, Z_NO_FLUSH);
+        out.append(buffer, sizeof(buffer) - zs.avail_out);
+    } while (ret == Z_OK);
+    EXPECT_EQ(Z_STREAM_END, ret);
+    inflateEnd(&zs);
+    return out;
+}
+
+// zlib takes at most 4 GiB of input per call: a body fed in pieces decompresses whole,
+// shown here with pieces of a few bytes instead of 4 GiB
+TEST(CompressString, FeedsTheWholeInput) {
+    std::string body;
+    for (int i = 0; body.size() < 100'000; ++i) {
+        body += "{\"seq_description\":\"q" + std::to_string(i) + "\"},";
+    }
+    for (size_t piece : { size_t(1), size_t(7), size_t(4096), body.size(), body.size() + 1 }) {
+        EXPECT_EQ(body, inflate_string(compress_string(body, Z_BEST_COMPRESSION, piece)))
+                << "piece " << piece;
+    }
+    EXPECT_EQ("", inflate_string(compress_string("", Z_BEST_COMPRESSION, 7)));
 }
 
 } // namespace
