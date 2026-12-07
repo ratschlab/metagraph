@@ -49,6 +49,10 @@ using mtg::common::logger;
 /**
  * Compress a STL string using zlib with given compression level and return
  * the binary data.
+ * zlib counts its input in 32 bits (uInt avail_in), so the text goes in
+ * pieces of at most |max_piece| bytes (0 or anything larger means uInt's
+ * maximum). Assigned whole, a text of 4 GiB or more was cut to its size
+ * modulo 2^32 and still finished a valid stream.
  * Source: https://panthema.net/2007/0328-ZLibString.html
  */
 std::string compress_string(const std::string &str, int compressionlevel, bool gzip,
@@ -63,11 +67,6 @@ std::string compress_string(const std::string &str, int compressionlevel, bool g
                      Z_DEFAULT_STRATEGY) != Z_OK)
         throw std::runtime_error("deflateInit failed while compressing.");
 
-    // zlib counts its input in 32 bits (uInt avail_in): the text is handed over in pieces of
-    // at most that many bytes, the last one with Z_FINISH. Assigned whole, a text of 4 GiB or
-    // more would be cut to its size modulo 2^32, and the server would answer 200 with a
-    // well-formed stream of that prefix. A text of one piece — every text below 4 GiB — is
-    // compressed exactly as by a single call
     const size_t piece_limit = std::numeric_limits<uInt>::max();
     const size_t piece_max = max_piece ? std::min(max_piece, piece_limit) : piece_limit;
     const char *next = str.data();
@@ -104,8 +103,8 @@ std::string compress_string(const std::string &str, int compressionlevel, bool g
             }
         }
         if (!zs.avail_in && left) {
-            // the next piece, once zlib consumed the last one (no input is added after
-            // Z_FINISH: that flush is used only once nothing is left)
+            // the next piece, once zlib consumed the last one (Z_FINISH only once
+            // nothing is left)
             const size_t piece = std::min(left, piece_max);
             zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(next));
             zs.avail_in = static_cast<uInt>(piece);
@@ -117,8 +116,7 @@ std::string compress_string(const std::string &str, int compressionlevel, bool g
 
         ret = deflate(&zs, left ? Z_NO_FLUSH : Z_FINISH);
 
-        // append the block to the output string (what this call wrote: total_out is a uLong,
-        // 32 bits on some platforms)
+        // append the block to the output string
         outstring.append(outbuffer, sizeof(outbuffer) - zs.avail_out);
     } while (ret == Z_OK);
 
@@ -135,10 +133,8 @@ std::string compress_string(const std::string &str, int compressionlevel, bool g
 
 namespace {
 
-// Request::connection is private and the pinned Simple-Web-Server has no accessor for it. An
-// explicit instantiation may name a private member ([temp.spec.general]/6): the one
-// conforming way to reach the connection's socket without patching the submodule. A
-// submodule bump that renames or retypes the member fails to compile here, loudly.
+// The pinned HTTP library exposes no socket accessor. Explicit instantiation can name
+// the private member ([temp.spec.general]/6).
 auto request_connection(const HttpServer::Request &request);
 template <auto Member>
 struct ConnectionOf {
@@ -606,18 +602,10 @@ void CappedHttpServer::accept() {
     });
 }
 
-// Whether the TCP connection |fd| is past its established state, with data still waiting
-// before the end: a peek returns that data, never the end behind it. The kernel's connection
-// state says it. A handler's connection leaves ESTABLISHED only by a FIN or a reset of the
-// peer (CLOSE_WAIT, CLOSED) or by the server's own shutdown — the HTTP server's content
-// timeout shuts the connection (FIN_WAIT1/2, CLOSING, TIME_WAIT, LAST_ACK) — and in every one
-// of these no response can be delivered. Reading only the peer's states is not enough: on
-// Linux, whose shutdown keeps the waiting bytes (macOS discards them, so the peek reads the
-// end), a walk that outlived the content timeout with bytes waiting would compute on to its
-// end, against the SPEC's "stopped by this too". SYN_RECV stays connected: an accepted
-// connection is there only under TCP Fast Open, which this server's listener does not enable,
-// and a live client must never read as gone. Not a TCP socket, or a platform without the
-// query: false (connected)
+// Queued bytes can hide a FIN or the server's own shutdown from MSG_PEEK.
+// A half-closed client can still read. Cache-off searches suppress the response
+// only if a stop check observes the FIN before all work has started.
+// SYN_RECV can be live with TCP Fast Open.
 static bool tcp_peer_finished(int fd) {
 #if defined(__linux__)
     struct tcp_info info;
@@ -648,15 +636,8 @@ bool peer_closed(int fd) {
     if (n == 0)
         return true;     // closed: an orderly close or a half-close
     if (n > 0) {
-        // Data waiting — a pipelined request, or bytes past the request such as a trailing
-        // CRLF (RFC 9112 §2.2) — hides a close behind it from the peek: the connection's
-        // state tells (otherwise a client that closed after a trailing CRLF would be
-        // walked to the end and answered into a dead socket)
         return tcp_peer_finished(fd);
     }
-    // EBADF and ENOTSOCK: the descriptor holds no connection (closed, or not a socket), so no
-    // client can be answered through it. The server's descriptor is always its connection's
-    // socket while the handler holds the request, so a request never meets these
     return errno == ECONNRESET || errno == ENOTCONN || errno == EPIPE || errno == ETIMEDOUT
         || errno == EBADF || errno == ENOTSOCK;
 }

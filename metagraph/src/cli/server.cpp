@@ -105,9 +105,7 @@ struct SearchSource {
  * answer account before it is built (lane T7-P1). With the request's `partial_refusal` a unit
  * whose values or own object would pass the bound is answered as its refused stub (no row; its
  * cut entry states `refused`); without it the request is refused (|budget| passed, a
- * graph::SearchAnswerTooLarge thrown, or nothing more built). With |stop| (the request's: its
- * client gone or the server stopping; lane T7-P2) no record starts once it answered true, and
- * SearchStopped is thrown once the records running have finished.
+ * graph::SearchAnswerTooLarge thrown, or nothing more built).
  */
 Json::Value process_search_request(const SearchRequest &request,
                                    const graph::AnnotatedDBG &anno_graph,
@@ -1385,15 +1383,8 @@ int run_server(Config *config) {
                     if (budget && budget->passed())
                         throw graph::SearchAnswerTooLarge(budget->max_bytes(), budget->account());
                 };
-                // The request's stop (lane T7-P2; SPEC-multigraph-envelope.md section 3): once
-                // its client is gone or the server stops, no further record, batch or pair
-                // starts (those running finish) and nothing is written. With the result cache
-                // (a handle) a client gone stops nothing: the request computes to its end and
-                // offers its answer to the cache, so that the client's retry is a hit while the
-                // cache retains it (Fable review M1; not an answer the cache BYPASSes, nor one
-                // evicted since: GPT review of train 7, P2); a
-                // shutdown stops it, its waiters with it (nothing is written to any of them).
-                // The reason is the one answered first
+                // A server shutdown stops every request, cache producers and their waiters too.
+                // Finish cache producers for other waiters and later retries.
                 SearchStop stop([&, r = request.get()]() -> const char * {
                     if (shutdown.stopping())
                         return "shutdown";
@@ -1411,7 +1402,6 @@ int run_server(Config *config) {
                         try {
                             SearchSource source;
                             source.index_fp = single_identity.fp;
-                            stop.note_pair_started();
                             result = process_search_request(search_request, *anno_graph.get(),
                                                             source, budget.get(), &stop);
                         } catch (...) {
@@ -1451,9 +1441,6 @@ int run_server(Config *config) {
                                 const std::string &graph_fname = targets[t].second.first;
                                 const std::string &anno_fname = targets[t].second.second;
                                 futures.push_back(graphs_pool.enqueue([&,config,t,graph_fname=graph_fname,anno_fname=anno_fname]() {
-                                    // a pair of a stopped request does not start (nothing
-                                    // waited for, loaded or searched); asked under a try as
-                                    // the rest of the task (a throw fails the request alone)
                                     try {
                                         if (stop())
                                             return std::exception_ptr();
@@ -1487,8 +1474,8 @@ int run_server(Config *config) {
                                             // a pair whose files changed since start-up is
                                             // refused before its memory is waited for
                                             refuse_changed_pair(name, { graph_fname, anno_fname });
-                                            // the wait for the memory is abandoned once the
-                                            // request stops (as lease_index's)
+                                            // A disconnect does not signal the reservations. They
+                                            // poll the stop every 100 ms, and once more after a wait.
                                             if (!reservations.reserve(index_size,
                                                                       [&]() { return stop(); }))
                                                 throw SearchStopped();
@@ -1519,14 +1506,12 @@ int run_server(Config *config) {
                                                         config_copy, preparation, std::move(mapping));
                                             });
                                             index = index_loaded.get();
-                                            // asked again after the load: a search not begun
                                             if (stop())
                                                 throw SearchStopped();
                                         } else {
                                             index = graphs_cache.at({ graph_fname, anno_fname }).get();
                                         }
 
-                                        stop.note_pair_started();
                                         answers[t] = process_search_request(search_request, *index,
                                                                             sources[t], budget.get(),
                                                                             &stop);
@@ -1546,9 +1531,7 @@ int run_server(Config *config) {
                                 }));
                             }
                         }
-                        // every pair's task ended (as PendingQueries waits for them): a stopped
-                        // request is stopped whatever its pairs raised; otherwise the first
-                        // failing pair in pair order
+                        // Join every pair before reporting cancellation or the first error in pair order.
                         std::exception_ptr failed;
                         for (auto &future : futures) {
                             if (auto ex = future.get(); ex && !failed)
@@ -1595,12 +1578,8 @@ int run_server(Config *config) {
                     // both copies until the handler returned)
                     Json::Value().swap(result);
                   } catch (const SearchStopped &) {
-                    // stopped (lane T7-P2): nothing is written (ClientGone; answer_request logs
-                    // this text as "Request <id>: <text>; no response written") and nothing of
-                    // the budget is logged, neither a unit refused nor a refusal nobody reads.
-                    // Why (the reason the stop answered first) and how far it got: the most
-                    // records any pair started of the request's records (counted here, on this
-                    // path only: the search read no further), and the pairs whose search began
+                    // Count the input here so completed requests need no extra FASTA pass.
+                    // A stopped request logs nothing of its budget.
                     const char *why = stop.reason();
                     throw ClientGone(fmt::format(
                             "{}, /search stopped: {} of {} records started, {} of {} pairs "

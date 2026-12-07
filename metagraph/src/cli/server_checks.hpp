@@ -62,7 +62,7 @@ struct AbandonedUsage {
     std::optional<double> cpu_ms;
 };
 
-// The client of the request is gone: nothing is written, and the connection is closed
+// End the HTTP request without sending a response.
 class ClientGone : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
@@ -280,18 +280,8 @@ RequestAnswer answer_request(const std::string &content, const std::string &enco
                              bool compact = false,
                              const ResponseControl *control = nullptr);
 
-// Whether the peer of the connected TCP socket |fd| is gone: a non-blocking peek (consuming
-// nothing) finds the connection closed — an orderly close or a half-close (the peer will send
-// nothing more; nginx's default treats it the same) — or reset, or |fd| holds no connection (a
-// negative or closed descriptor, or one that is no socket). Data waiting (a pipelined request,
-// a trailing CRLF) hides a close behind it from the peek, so then the kernel's TCP state is
-// read (Linux TCP_INFO, macOS TCP_CONNECTION_INFO): any state past ESTABLISHED is gone — the
-// peer's FIN (CLOSE_WAIT) or reset (CLOSED), and the server's own shutdown at its content
-// timeout (FIN_WAIT1/2 and the states after it), in which nothing can be delivered either —,
-// ESTABLISHED (and SYN_RECV, a TCP Fast Open connection's, which this server does not enable)
-// connected. On another platform, or for a socket that is not TCP, data waiting reads
-// "connected" (a close behind it is then not seen until the data is read). Nothing to read
-// yet: connected. An error that says nothing about the peer reads "connected".
+// Poll for a close, reset, or server shutdown without consuming request bytes.
+// On Linux and macOS, TCP state also detects a close behind unread data.
 bool peer_closed(int fd);
 
 // |value| as the server writes it: compact (no indentation) or the default writer's

@@ -964,6 +964,33 @@ To load up a MetaGraph index in server mode for querying it with the Python API 
                            --port <PORT> \
                            --parallel <NUM_THREADS>
 
+With the ``/search`` result cache off (``--cache-size 0``), a ``/search`` whose client is gone
+stops starting work. The client counts as gone once its close, reset or half-close of the
+connection has reached the server, or once the server's own 15-minute content timeout has
+closed the connection. From then on, the request starts no further query sequence, batch or
+graph pair. A query sequence already running finishes; a batch or graph pair already running
+skips the sequences it has not started, and a batch still aligning skips its remaining
+alignments and its query graph. The server writes nothing, closes the connection and logs one
+line (``<p>`` counts the graph pairs of which at least one query sequence started)::
+
+    [Server] Request <id>: client gone, /search stopped: <r> of <n> records started, <p> of <P> pairs started; no response written
+
+A client that keeps its connection open in both directions until the answer has arrived sees
+no change. A client or TCP-level forwarder that shuts down its sending side once the request is
+sent (for example ``nc -N``, ``socat`` or ``ssh -L``) counts as gone, so a server with
+``--cache-size 0`` sends it no response, unless all of the request's work had already started
+when the half-close arrived. nginx's HTTP proxying does not half-close its upstream
+connections.
+
+The content timeout runs on the HTTP server's threads: while all of them are busy with long
+requests, it fires late, or only once one of them is free. A client that vanishes without its
+close or reset reaching the server (a network drop, an expired NAT entry) is not seen as gone
+until then.
+
+With the cache on (the default), a gone client stops nothing: the search runs to its end and
+stores its answer if it fits in the cache, so a retry of the same request is answered from the
+cache while the cache retains it.
+
 .. _configured_pair_id:
 
 Pair identifiers in server responses

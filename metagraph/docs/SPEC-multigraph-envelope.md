@@ -171,10 +171,10 @@ The answer keeps its upstream shape (a list of `{seq_description, results, ...}`
   started; no response written` (the reason the stop answered first; <r>: the most records one pair started, on the
   batched path the records whose query on their batch's query graph began; <n>: the request's records, with
   `--fwd-and-reverse` each record and its reverse complement; <P>: the pairs selected, 1 on a single-graph server;
-  <p>: those whose search began). A request that waited for a stopped one logs `[Server] Request <id>: shutdown,
-  /search stopped while waiting for request <producer>; no response written` instead (<producer>: the stopped
-  request's id, whose line has the counts). No capability states it: a client that is there, and has not
-  half-closed, gets the same answer.
+  <p>: those of which at least one record started, as master counts them since #772). A request that waited for a
+  stopped one logs `[Server] Request <id>: shutdown, /search stopped while waiting for request <producer>; no
+  response written` instead (<producer>: the stopped request's id, whose line has the counts). No capability states
+  it: a client that is there, and has not half-closed, gets the same answer.
 - `GET /column_labels` (H3), which tags nothing with a name, lists each distinct pair once, at its first place in
   the answers' order (the names in byte order, each name's pairs in the list's order), its labels in column
   order (section 8).
