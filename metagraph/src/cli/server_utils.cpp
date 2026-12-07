@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cerrno>
+#include <limits>
 
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -24,18 +25,25 @@ using mtg::common::logger;
 /**
  * Compress a STL string using zlib with given compression level and return
  * the binary data.
+ * zlib counts its input in 32 bits (uInt avail_in), so the text goes in
+ * pieces of at most |max_piece| bytes (0 or anything larger means uInt's
+ * maximum). Assigned whole, a text of 4 GiB or more was cut to its size
+ * modulo 2^32 and still finished a valid stream.
  * Source: https://panthema.net/2007/0328-ZLibString.html
  */
 std::string compress_string(const std::string &str,
-                            int compressionlevel = Z_BEST_COMPRESSION) {
+                            int compressionlevel = Z_BEST_COMPRESSION,
+                            size_t max_piece = 0) {
     z_stream zs; // z_stream is zlib's control structure
     memset(&zs, 0, sizeof(zs));
 
     if (deflateInit(&zs, compressionlevel) != Z_OK)
         throw std::runtime_error("deflateInit failed while compressing.");
 
-    zs.next_in = (Bytef *)(str.data());
-    zs.avail_in = str.size(); // set the z_stream's input
+    const size_t piece_limit = std::numeric_limits<uInt>::max();
+    const size_t piece_max = max_piece ? std::min(max_piece, piece_limit) : piece_limit;
+    const char *next = str.data();
+    size_t left = str.size();
 
     int ret;
     char outbuffer[32768];
@@ -43,15 +51,22 @@ std::string compress_string(const std::string &str,
 
     // retrieve the compressed bytes blockwise
     do {
+        if (!zs.avail_in && left) {
+            // the next piece, once zlib consumed the last one (Z_FINISH only once
+            // nothing is left)
+            const size_t piece = std::min(left, piece_max);
+            zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(next));
+            zs.avail_in = static_cast<uInt>(piece);
+            next += piece;
+            left -= piece;
+        }
         zs.next_out = reinterpret_cast<Bytef *>(outbuffer);
         zs.avail_out = sizeof(outbuffer);
 
-        ret = deflate(&zs, Z_FINISH);
+        ret = deflate(&zs, left ? Z_NO_FLUSH : Z_FINISH);
 
-        if (outstring.size() < zs.total_out) {
-            // append the block to the output string
-            outstring.append(outbuffer, zs.total_out - outstring.size());
-        }
+        // append the block to the output string
+        outstring.append(outbuffer, sizeof(outbuffer) - zs.avail_out);
     } while (ret == Z_OK);
 
     deflateEnd(&zs);
